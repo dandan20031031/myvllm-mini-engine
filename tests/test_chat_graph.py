@@ -54,8 +54,7 @@ def test_cli_cuda_graph_routes_each_chat_turn_and_clear_keeps_history_correct(mo
     calls = install_cli_runner(monkeypatch)
     commands = iter(("first", "second", "/clear", "new conversation", "/exit"))
     monkeypatch.setattr("builtins.input", lambda prompt: next(commands))
-    monkeypatch.setattr("sys.argv", ["mini_engine", "--chat", "--cuda-graph", "--max-new-tokens", "4",
-                                    "--decode-backend", "cuda", "--data-backend", "cuda"])
+    monkeypatch.setattr("sys.argv", ["mini_engine", "--chat", "--cuda-graph", "--max-new-tokens", "4"])
     main()
     assert len(calls["load"]) == 1
     assert [len(messages) for messages, _, _ in calls["chat"]] == [1, 3, 1]
@@ -75,8 +74,7 @@ def test_cli_default_chat_remains_eager(monkeypatch):
 
 def test_cli_single_prompt_forwards_cuda_graph_flag(monkeypatch, capsys):
     calls = install_cli_runner(monkeypatch)
-    monkeypatch.setattr("sys.argv", ["mini_engine", "--prompt", "hello", "--cuda-graph", "--max-new-tokens", "4",
-                                    "--decode-backend", "cuda", "--data-backend", "cuda"])
+    monkeypatch.setattr("sys.argv", ["mini_engine", "--prompt", "hello", "--cuda-graph", "--max-new-tokens", "4"])
     main()
     assert calls["generate"] == [("hello", 4, {"use_cuda_graph": True})]
     assert '"text": "answer"' in capsys.readouterr().out
@@ -94,11 +92,9 @@ def test_cli_rejects_graph_with_speculative_before_loading_weights(monkeypatch, 
 
 def make_tiny_runner(*, device="cpu", dtype=torch.float32, ids=(1, 3, 5), num_blocks=24):
     torch.manual_seed(291)
-    config = Qwen3Config(41, 32, 64, 2, 4, 2, 16, max_position_embeddings=64)
-    cuda = device == "cuda"
-    model = NativeQwen3(config, "math", "cuda" if cuda else "torch",
-                       "cuda" if cuda else "torch", "cuda" if cuda else "torch",
-                       "cuda" if cuda else "torch").to(device=device, dtype=dtype).eval()
+    head_dim = 64 if device == "cuda" else 16
+    config = Qwen3Config(41, 32, 64, 2, 4, 2, head_dim, max_position_embeddings=64)
+    model = NativeQwen3(config).to(device=device, dtype=dtype).eval()
     return NativeQwen3Runner(model, ChatTokenizer(ids), num_blocks=num_blocks, block_size=4, eos_token_ids=[])
 
 

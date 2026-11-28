@@ -7,6 +7,7 @@ import pytest
 import torch
 
 from mini_engine.engine.request import GenerationRequest, RequestState
+from mini_engine.engine.runtime import NativeBatchRuntime
 from mini_engine.model import NativeQwen3, NativeQwen3Runner, Qwen3Config
 
 
@@ -32,7 +33,7 @@ class FakeGraphManager:
 
 def make_runner():
     config = Qwen3Config(23, 16, 32, 1, 2, 1, 8, max_position_embeddings=64)
-    model = NativeQwen3(config, "math")
+    model = NativeQwen3(config)
     return NativeQwen3Runner(model, None, num_blocks=24, block_size=4, eos_token_ids=[])
 
 
@@ -78,13 +79,28 @@ def test_closed_runtime_rejects_execution(operation):
         operation(runtime)
 
 
-def test_close_restores_scheduler_callbacks_without_overwriting_new_callbacks():
+def test_runtime_and_scheduler_share_one_kv_cache_manager():
+    # The scheduler receives no runtime callbacks: both layers drive the same
+    # KVCacheManager, so closing a session cannot leave stale hooks behind.
     runtime = make_runner().create_batch_runtime()
-    custom_evict = lambda *args, **kwargs: False
-    runtime.scheduler.evict_cache = custom_evict
+    assert runtime.kv_cache is runtime.scheduler.kv_cache
+    assert runtime.prefix_cache is runtime.kv_cache.prefix_cache
+    assert runtime.enable_prefix_cache is runtime.kv_cache.enable_prefix_cache
+    assert not hasattr(runtime.scheduler, "prepare_request")
+    assert not hasattr(runtime.scheduler, "evict_cache")
     runtime.close()
-    assert runtime.scheduler.prepare_request is None
-    assert runtime.scheduler.evict_cache is custom_evict
+    assert runtime.closed
+
+
+def test_session_rejects_a_prefix_cache_from_another_allocator():
+    from mini_engine.cache import BlockManager, PrefixCache
+
+    runtime = make_runner().create_batch_runtime()
+    foreign = PrefixCache(BlockManager(4, 4))
+    with pytest.raises(ValueError, match="same block manager"):
+        NativeBatchRuntime(runtime.model, runtime.scheduler, runtime.cache,
+                           prefix_cache=foreign, enable_prefix_cache=False)
+    runtime.close()
 
 
 def test_owned_graph_manager_and_scratch_are_released(monkeypatch):
@@ -251,8 +267,8 @@ def test_failed_cuda_synchronization_retains_resources_for_safe_retry(monkeypatc
     reason="set MINI_ENGINE_TEST_CUDA=1 with CUDA available",
 )
 def test_real_cuda_close_retires_replay_before_kv_pages_are_reused():
-    config = Qwen3Config(41, 32, 64, 2, 4, 2, 16, max_position_embeddings=64)
-    model = NativeQwen3(config, "math", "cuda", "cuda", "cuda", "cuda").to(
+    config = Qwen3Config(41, 32, 64, 2, 4, 2, 64, max_position_embeddings=64)
+    model = NativeQwen3(config).to(
         device="cuda", dtype=torch.float16)
     runner = NativeQwen3Runner(model, None, num_blocks=24, block_size=4, eos_token_ids=[])
     runtime = runner.create_batch_runtime(use_cuda_graph=True, graph_batch_sizes=(1, 2),

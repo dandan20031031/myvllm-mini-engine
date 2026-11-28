@@ -4,15 +4,15 @@ from __future__ import annotations
 
 import torch
 
-from ..cache import PrefixCache
+from .. import ops as ops_module
+from ..cache.manager import HybridCacheManager
 from .batch import PrefillBatch
 from .cuda_graph import DecodeGraphManager
-from ..sampling import sample_next_token
-from .request import GenerationRequest, RequestState
+from .request import GenerationRequest
 
 
 class NativeBatchRuntime:
-    """Connect a Scheduler to a NativeQwen3 model.
+    """Connect a Scheduler to a native dense or hybrid model.
 
     Decode executes before bounded, packed prefill chunks. Shared complete
     prompt pages are immutable; an exact hit can sample cached boundary logits
@@ -27,8 +27,17 @@ class NativeBatchRuntime:
         self.model = model
         self.scheduler = scheduler
         self.cache = cache
-        self.prefix_cache = prefix_cache if prefix_cache is not None else PrefixCache(scheduler.block_manager)
-        self.enable_prefix_cache = bool(enable_prefix_cache)
+        # The session and its scheduler share one KV policy object. Runtime no
+        # longer injects prefix/eviction callbacks into the scheduler.
+        self.kv_cache = scheduler.kv_cache
+        self._hybrid = isinstance(self.kv_cache, HybridCacheManager)
+        if self._hybrid:
+            from .hybrid_cuda_graph import HybridDecodeGraphManager
+
+            if self.kv_cache.cache is not cache or (graph_manager is not None and (
+                    not isinstance(graph_manager, HybridDecodeGraphManager) or graph_manager.cache is not cache)):
+                raise ValueError("hybrid batching requires its own cache and a matching hybrid graph manager")
+        self.kv_cache.configure(prefix_cache=prefix_cache, enable_prefix_cache=enable_prefix_cache)
         if prefill_chunk_size is not None:
             if prefill_chunk_size <= 0:
                 raise ValueError("prefill_chunk_size must be positive or None")
@@ -36,10 +45,8 @@ class NativeBatchRuntime:
         if sampling_backend not in {"torch", "cuda"}:
             raise ValueError("sampling backend must be torch or cuda")
         self.sampling_backend = sampling_backend
-        self._previous_prepare_request = scheduler.prepare_request
-        self._previous_evict_cache = scheduler.evict_cache
-        scheduler.prepare_request = self.admit_prefix
-        scheduler.evict_cache = self.prefix_cache.evict_until_free
+        # Numeric sampling goes through the same operator boundary as the model.
+        self.ops = getattr(model, "ops", None) or ops_module.resolve_ops()
         self.eos_token_ids = {eos_token_ids} if isinstance(eos_token_ids, int) else set(eos_token_ids or [])
         self.graph_manager = graph_manager
         self.graph_padding_block_ids = None
@@ -54,6 +61,19 @@ class NativeBatchRuntime:
     def closed(self) -> bool:
         return self._closed
 
+    @property
+    def prefix_cache(self):
+        """Session prefix index, owned by the shared KV manager."""
+        return self.kv_cache.prefix_cache
+
+    @property
+    def enable_prefix_cache(self) -> bool:
+        return self.kv_cache.enable_prefix_cache
+
+    @enable_prefix_cache.setter
+    def enable_prefix_cache(self, enabled: bool) -> None:
+        self.kv_cache.configure(enable_prefix_cache=enabled)
+
     def _ensure_open(self) -> None:
         if self._closed or self._closing:
             raise RuntimeError("native batch runtime is closed")
@@ -61,7 +81,8 @@ class NativeBatchRuntime:
     def close(self) -> None:
         """Release this session after its owning worker has stopped executing.
 
-        Model weights and KV tensors belong to the runner. A borrowed graph
+        Model weights belong to the runner. The hybrid session owns its cache.
+        A borrowed graph
         manager and caller-provided scratch pages remain caller-owned. Borrowed
         managers cannot be used concurrently by another runtime. Buckets using
         this session's own scratch cannot survive page release.
@@ -81,7 +102,7 @@ class NativeBatchRuntime:
             requests = list(self.scheduler.waiting) + list(self.scheduler.running.values())
             for request in requests:
                 self.scheduler.abort(request.request_id)
-            self.prefix_cache.clear()
+            self.kv_cache.clear_prefix_cache()
             manager = self.graph_manager
             if manager is not None:
                 if self._owns_graph_manager:
@@ -103,13 +124,11 @@ class NativeBatchRuntime:
             self._replaced_graph_buckets.clear()
             self.graph_manager = None
             if self._graph_padding_owner is not None:
-                self.scheduler.block_manager.release(self._graph_padding_owner)
+                self.kv_cache.free(self._graph_padding_owner)
                 self._graph_padding_owner = None
             self.graph_padding_block_ids = None
-            if self.scheduler.prepare_request == self.admit_prefix:
-                self.scheduler.prepare_request = self._previous_prepare_request
-            if self.scheduler.evict_cache == self.prefix_cache.evict_until_free:
-                self.scheduler.evict_cache = self._previous_evict_cache
+            if self._hybrid:
+                self.kv_cache.cache = self.cache = self.model = None
             self._closed = True
         finally:
             self._closing = False
@@ -118,6 +137,9 @@ class NativeBatchRuntime:
     def _retire_graph_bucket(bucket) -> None:
         # A caller may still hold a bucket reference for diagnostics. Prevent
         # that stale reference from replaying writes after its pages are freed.
+        if callable(getattr(bucket, "retire", None)):
+            bucket.retire()
+            return
         for name in ("graph", "logits", "sampled_token_ids"):
             if hasattr(bucket, name):
                 setattr(bucket, name, None)
@@ -132,31 +154,21 @@ class NativeBatchRuntime:
             self.admit_prefix(request)
 
     def admit_prefix(self, request: GenerationRequest) -> int:
+        """Record the longest shared prefix on ``request``; returns its length."""
         self._ensure_open()
-        request.prefix_cache_key = None
-        request.prefix_block_ids = []
-        request.prefix_len = 0
-        request.prefix_next_logits = None
-        if not self.enable_prefix_cache:
-            return 0
-        entry = self.prefix_cache.lookup(request.prompt_token_ids)
-        if entry is not None and len(entry.token_key) == request.prompt_len and entry.next_logits is None:
-            # Recomputing the final token would write a shared complete page.
-            # Use a shorter valid prefix (or private recomputation) instead.
-            entry = self.prefix_cache.lookup(request.prompt_token_ids[:-1])
-        if entry is None:
-            return 0
-        request.prefix_cache_key = entry.token_key
-        request.prefix_block_ids = list(entry.block_ids)
-        request.prefix_len = len(entry.token_key)
-        request.prefix_next_logits = entry.next_logits
+        self.kv_cache.get_computed_blocks(request)
         return request.prefix_len
+
+    def abort(self, request_id: str) -> None:
+        """Cancel a queued or running request on the owning worker."""
+        self._ensure_open()
+        self.scheduler.abort(request_id)
 
     def _sample(self, logits, requests):
         params = [(r.temperature, r.top_k, r.top_p) for r in requests]
         if all(value == params[0] for value in params):
-            return sample_next_token(logits, *params[0], backend=self.sampling_backend)
-        return torch.cat([sample_next_token(logits[row:row + 1], *params[row], backend=self.sampling_backend)
+            return self.ops.sample(logits, *params[0])
+        return torch.cat([self.ops.sample(logits[row:row + 1], *params[row])
                           for row in range(len(requests))])
 
     def _get_graph_bucket(self, batch_size, max_blocks, padding):
@@ -191,16 +203,33 @@ class NativeBatchRuntime:
         device = self.cache.device
         token_ids = [request.output_token_ids[-1] for request in requests]
         offsets = [request.total_len - 1 for request in requests]
-        width = max(len(request.block_ids) for request in requests)
-        if self.graph_manager is None:
+        if self._hybrid:
+            tables = [request.block_table for request in requests]
+            slots = self.kv_cache.state_slots(requests)
+            width = max(map(len, tables))
+            manager = self.graph_manager
+            if manager is None or len(requests) > manager.batch_sizes[-1] or width > manager.block_buckets[-1]:
+                logits = self.model.forward_decode_batch(torch.tensor(token_ids, dtype=torch.long), self.cache,
+                                                         tables, offsets, state_slots=slots)
+                chosen = self._sample(logits, requests).cpu().tolist()
+            else:
+                bucket = self._get_graph_bucket(len(requests), width, self.graph_padding_block_ids)
+                if not bucket.captured:
+                    bucket.capture()
+                greedy = bucket.capture_sampling and all(request.temperature == 0 for request in requests)
+                output = bucket.replay_metadata(token_ids, offsets, tables, state_slots=slots, sample=greedy)
+                chosen = (output if greedy else self._sample(output, requests)).cpu().tolist()
+        elif self.graph_manager is None:
+            width = max(len(request.block_table) for request in requests)
             tokens = torch.tensor(token_ids, device=device, dtype=torch.long)
             positions = torch.tensor(offsets, device=device, dtype=torch.long)
             tables = torch.full((len(requests), width), -1, device=device, dtype=torch.long)
             for row, request in enumerate(requests):
-                tables[row, : len(request.block_ids)] = torch.tensor(request.block_ids, device=device)
+                tables[row, : len(request.block_table)] = torch.tensor(request.block_table, device=device)
             logits = self.model.forward_decode_batch(tokens, self.cache, tables, positions)
             chosen = self._sample(logits, requests).cpu().tolist()
         else:
+            width = max(len(request.block_table) for request in requests)
             padding = self.graph_padding_block_ids
             if padding is None:
                 raise RuntimeError("graph replay requires reserved graph_padding_block_ids")
@@ -208,14 +237,16 @@ class NativeBatchRuntime:
             if not bucket.captured:
                 bucket.capture()
             greedy_in_graph = bucket.capture_sampling and all(request.temperature == 0 for request in requests)
-            output = bucket.replay_metadata(token_ids, offsets, [request.block_ids for request in requests],
+            output = bucket.replay_metadata(token_ids, offsets, [request.block_table for request in requests],
                                             sample=greedy_in_graph)
             chosen = (output if greedy_in_graph else self._sample(output, requests)).cpu().tolist()
+        return self._record_tokens(requests, chosen)
+
+    def _record_tokens(self, requests, token_ids):
         result = {}
-        for row, request in enumerate(requests):
-            token_id = int(chosen[row])
-            finished = token_id in self.eos_token_ids
-            self.scheduler.on_token(request, token_id, finished=finished)
+        for request, token_id in zip(requests, token_ids):
+            token_id = int(token_id)
+            self.scheduler.on_token(request, token_id, finished=token_id in self.eos_token_ids)
             result[request.request_id] = token_id
         return result
 
@@ -230,15 +261,15 @@ class NativeBatchRuntime:
             # protocol. Native Qwen3 always uses the packed implementation.
             return self._prefill_reference(requests)
         try:
-            active = [request for request in requests if request.prefill_end > request.prefill_start]
+            active = [request for request in requests if request.num_scheduled_tokens]
             logits_by_request = {}
             if active:
                 batch = PrefillBatch.from_sequences(
                     [request.prompt_token_ids[request.prefill_start:request.prefill_end] for request in active],
-                    [request.block_ids for request in active],
+                    [request.block_table for request in active],
                     [request.prefill_start for request in active],
-                    block_size=self.scheduler.block_manager.block_size,
-                    num_blocks=self.scheduler.block_manager.num_blocks, device=self.cache.device,
+                    block_size=self.kv_cache.block_size,
+                    num_blocks=self.kv_cache.num_blocks, device=self.cache.device,
                 )
                 needed_rows, boundaries, last_rows = set(), {}, {}
                 for index, request in enumerate(active):
@@ -254,7 +285,11 @@ class NativeBatchRuntime:
                         needed_rows.add(row)
                         boundaries[request.request_id] = boundary, row
                 selected = sorted(needed_rows)
-                if len(active) == 1:
+                if self._hybrid:
+                    rows = self.model.forward_prefill_batch(
+                        batch, self.cache, logits_rows=selected, state_slots=self.kv_cache.state_slots(active),
+                    )
+                elif len(active) == 1:
                     request = active[0]
                     # Preserve the public single-request hook/position contract.
                     rows = self.model(batch.input_ids, self.cache, position=request.prefill_start,
@@ -266,8 +301,8 @@ class NativeBatchRuntime:
                     if request.request_id in boundaries:
                         boundary, row = boundaries[request.request_id]
                         slot = lookup[row]
-                        self.prefix_cache.insert(request.prompt_token_ids[:boundary], request.block_ids,
-                                                 next_logits=rows[slot:slot + 1])
+                        self.kv_cache.insert_prefix(request.prompt_token_ids[:boundary], request.block_table,
+                                                    next_logits=rows[slot:slot + 1])
                     if request.request_id in last_rows:
                         slot = lookup[last_rows[request.request_id]]
                         logits_by_request[request.request_id] = rows[slot:slot + 1]
@@ -285,12 +320,7 @@ class NativeBatchRuntime:
             if not ready:
                 return {}
             chosen = self._sample(torch.cat(logits, dim=0), ready).cpu().tolist()
-            result = {}
-            for request, token_id in zip(ready, chosen):
-                token_id = int(token_id)
-                self.scheduler.on_token(request, token_id, finished=token_id in self.eos_token_ids)
-                result[request.request_id] = token_id
-            return result
+            return self._record_tokens(ready, chosen)
         except Exception:
             # A packed execution failure cannot safely be attributed to a row.
             for request in requests:
@@ -308,10 +338,10 @@ class NativeBatchRuntime:
                     prompt = torch.tensor(request.prompt_token_ids[start:end], device=self.cache.device, dtype=torch.long)
                     rows = self.model(prompt, self.cache, request.block_ids, position=start)
                     logits = rows[-1:]
-                    boundary = end // self.scheduler.block_manager.block_size * self.scheduler.block_manager.block_size
+                    boundary = end // self.kv_cache.block_size * self.kv_cache.block_size
                     if self.enable_prefix_cache and boundary > start:
-                        self.prefix_cache.insert(
-                            request.prompt_token_ids[:boundary], request.block_ids,
+                        self.kv_cache.insert_prefix(
+                            request.prompt_token_ids[:boundary], request.block_table,
                             next_logits=rows[boundary - start - 1:boundary - start],
                         )
                 else:
@@ -352,8 +382,3 @@ class NativeBatchRuntime:
                     self.scheduler.abort(request.request_id)
             raise
         return generated
-
-    def finish_request(self, request: GenerationRequest) -> None:
-        if not request.is_finished:
-            self.scheduler.abort(request.request_id)
-            request.finish("stop")

@@ -122,12 +122,11 @@ def main():
         raise SystemExit("decode-steps, atol and rtol must be nonnegative")
     prompts = args.prompts or ["用一句话解释 KV Cache。", "Explain continuous batching in one sentence."]
     common = dict(
-        device=args.device, dtype=torch.float16, prefill_backend="cuda",
-        decode_backend="cuda", elementwise_backend="cuda", data_backend="cuda",
+        device=args.device, dtype=torch.float16,
         num_blocks=64, block_size=16, local_files_only=True,
         fuse_projections=args.fuse_projections,
     )
-    reference = NativeQwen3Runner.from_pretrained(args.model, linear_backend="cuda", **common)
+    reference = NativeQwen3Runner.from_pretrained(args.model, **common)
     prompt_ids = [
         reference.tokenizer.apply_chat_template(
             [{"role": "user", "content": prompt}], tokenize=True,
@@ -138,10 +137,7 @@ def main():
     del reference
     gc.collect()
     torch.cuda.empty_cache()
-    candidate = NativeQwen3Runner.from_pretrained(
-        args.model, linear_backend=args.linear_backend,
-        **{**common, "prefill_backend": args.prefill_backend},
-    )
+    candidate = NativeQwen3Runner.from_pretrained(args.model, **common)
     fp16_checks = []
     for prompt, ids, expected in zip(prompts, prompt_ids, baseline):
         actual = trace(candidate.model, ids, args.decode_steps, expected["token_ids"])

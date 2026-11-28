@@ -1,4 +1,4 @@
-"""Single-request greedy prompt-lookup speculation without a second model.
+"""Single-request greedy speculation via prompt lookup or a native MTP layer.
 
 Only the accepted prefix is committed logically. Rejected KV suffixes are
 overwritten on the next forward; allocator tail pages are returned immediately.
@@ -64,11 +64,11 @@ class SpeculativeGenerationResult(IncrementalGenerationResult):
 def generate_speculative(
     runner, prompt=None, max_new_tokens=128, *, messages=None,
     max_draft_tokens=4, min_ngram_size=2, max_ngram_size=4,
-    adaptive_draft=False, temperature=0.0, top_k=0, top_p=1.0,
+    adaptive_draft=False, temperature=0.0, top_k=0, top_p=1.0, mtp=None, raw_prompt=False,
+    use_cuda_graph=False,
 ):
-    """Generate exact greedy target decisions with verified prompt-lookup drafts.
+    """Generate greedy target decisions with verified drafts.
 
-    This path uses eager multi-token suffix verification, not decode CUDA Graph.
     Floating-point differences between suffix and one-token kernels can change
     near-tied argmax decisions; benchmark output equality explicitly.
     """
@@ -80,23 +80,38 @@ def generate_speculative(
             or min_ngram_size <= 0 or max_ngram_size < min_ngram_size):
         raise ValueError("ngram sizes must satisfy 0 < min <= max")
     if temperature != 0.0 or top_k != 0 or top_p != 1.0:
-        raise ValueError("prompt-lookup speculation currently supports greedy decoding only")
-    if runner._busy:
-        raise RuntimeError("native runner currently supports one active request")
-    if messages is None:
-        if prompt is None:
-            raise ValueError("prompt or messages is required")
-        messages = [{"role": "user", "content": prompt}]
-    ids = runner.tokenizer.apply_chat_template(
-        list(messages), tokenize=True, add_generation_prompt=True,
-        enable_thinking=runner.enable_thinking, return_tensors="pt",
-    )[0].to(device=runner.cache.device, dtype=torch.long)
+        raise ValueError("speculative decoding currently supports greedy decoding only")
+    if mtp is not None and max_draft_tokens != 1:
+        raise ValueError("Qwen3.6 MTP currently requires max_draft_tokens=1")
+    runner._ensure_generation_ready()
+    if use_cuda_graph:
+        if mtp is None:
+            raise ValueError("speculative CUDA Graph requires Qwen3.6 MTP")
+        runner._validate_chat_graph(temperature)
+    if raw_prompt:
+        if messages is not None or prompt is None:
+            raise ValueError("raw_prompt requires a plain prompt")
+        ids = runner.tokenizer(prompt, add_special_tokens=False, return_tensors="pt").input_ids[0]
+    else:
+        if messages is None:
+            if prompt is None:
+                raise ValueError("prompt or messages is required")
+            messages = [{"role": "user", "content": prompt}]
+        ids = runner.tokenizer.apply_chat_template(
+            list(messages), tokenize=True, add_generation_prompt=True,
+            enable_thinking=runner.enable_thinking, return_tensors="pt", return_dict=False,
+        )[0]
+    ids = ids.to(dtype=torch.long)
+    if mtp is None:
+        ids = ids.to(device=runner.cache.device)
     if ids.numel() == 0:
         raise ValueError("prompt must contain at least one token")
     required = ids.numel() + max_new_tokens - 1
     if required > runner.model.config.max_position_embeddings:
         raise ValueError("prompt and output budget exceed context limit")
-    if not runner.block_manager.can_allocate(required):
+    required_pages = runner.block_manager.blocks_required(required)
+    scratch = 2 if use_cuda_graph and max_new_tokens >= 3 and runner._mtp_graph_padding is None else 0
+    if required_pages + scratch > runner.block_manager.free_blocks:
         raise MemoryError("prompt and output budget exceed KV cache capacity")
     eos = runner.eos_token_ids
     if eos is None:
@@ -114,14 +129,25 @@ def generate_speculative(
         "rejection_rounds": 0, "bonus_tokens": 0, "rollback_tokens": 0,
         "draft_budgets": [],
     }
+    if mtp is not None:
+        stats.update(method="greedy_mtp", draft_model="qwen36_mtp", mtp_forward_calls=0,
+                     mtp_draft_ms=0.0, target_verification_ms=0.0)
+        del stats["min_ngram_size"], stats["max_ngram_size"]
+        if use_cuda_graph:
+            stats["verification_graph_replays"] = 0
     allocated = False
     runner._busy = True
     try:
         blocks = runner.block_manager.allocate("single", ids.numel())
         allocated = True
+        runner._prepare_request()
         runner._sync()
         started = time.perf_counter()
-        logits = runner.model(ids, runner.cache, blocks)[-1:]
+        if mtp is None:
+            logits = runner.model(ids, runner.cache, blocks)[-1:]
+        else:
+            logits, hidden = runner.model(ids, runner.cache, blocks, logits_rows=[ids.numel() - 1],
+                                          return_hidden=True)
         stats["target_forward_calls"] += 1
         first_token = int(logits.argmax(-1).item())
         generated.append(first_token)
@@ -131,13 +157,32 @@ def generate_speculative(
         # All history except its final emitted token is present in KV.
         position = ids.numel()
         reason = "stop" if first_token in eos_ids else "length"
+        mtp_cache = None
+        graph_bucket = None
+        if mtp is not None:
+            mtp_position = 0
+            mtp_inputs = history[1:]
         while len(generated) < max_new_tokens and generated[-1] not in eos_ids:
             remaining = max_new_tokens - len(generated)
             cap = min(budget.current, remaining - 1)
             stats["draft_budgets"].append(cap)
-            draft = prompt_lookup(
-                history, cap, min_ngram_size=min_ngram_size, max_ngram_size=max_ngram_size,
-            )
+            if mtp is None:
+                draft = prompt_lookup(history, cap, min_ngram_size=min_ngram_size, max_ngram_size=max_ngram_size)
+            elif cap:
+                if mtp_cache is None:
+                    mtp_cache = mtp.create_cache(runner.cache)
+                    if use_cuda_graph:
+                        graph_bucket = runner._mtp_verification_bucket(required_pages)
+                    else:
+                        checkpoint = runner.cache.verification_checkpoint(0)
+                draft_started = time.perf_counter()
+                logits = mtp(mtp_inputs, hidden, mtp_position, blocks, mtp_cache, runner.model)
+                draft = [int(logits.argmax(-1).item())]
+                stats["mtp_draft_ms"] += (time.perf_counter() - draft_started) * 1000
+                mtp_position += len(mtp_inputs)
+                stats["mtp_forward_calls"] += 1
+            else:
+                draft = []
             # Never propose tokens after a known EOS in the copied continuation.
             for index, token_id in enumerate(draft):
                 if token_id in eos_ids:
@@ -146,14 +191,28 @@ def generate_speculative(
             stats["proposed_tokens"] += len(draft)
             stats["decode_rounds"] += 1
             stats["verification_rounds" if draft else "fallback_rounds"] += 1
-            inputs = torch.tensor([generated[-1], *draft], device=runner.cache.device, dtype=torch.long)
-            written_end = position + len(inputs)
+            tokens = [generated[-1], *draft]
+            written_end = position + len(tokens)
             blocks = runner.block_manager.grow("single", written_end)
-            verified = runner.model(inputs, runner.cache, blocks, position=position)
+            verification_started = time.perf_counter()
+            if graph_bucket is not None and draft:
+                chosen, hidden, checkpoint = graph_bucket.verify(tokens, position, blocks)
+                targets = chosen.tolist()
+                stats["verification_graph_replays"] += 1
+            else:
+                input_device = runner.cache.device if mtp is None else "cpu"
+                inputs = torch.tensor(tokens, device=input_device, dtype=torch.long)
+                if mtp is None:
+                    verified = runner.model(inputs, runner.cache, blocks, position=position)
+                else:
+                    verified, hidden = runner.model(inputs, runner.cache, blocks, position=position,
+                                                    return_hidden=True, verification_state=checkpoint if draft else None)
+                if verified.ndim != 2 or verified.shape[0] != len(tokens):
+                    raise RuntimeError("target verification must return one logit row per input token")
+                targets = verified.argmax(-1).tolist()
             stats["target_forward_calls"] += 1
-            if verified.ndim != 2 or verified.shape[0] != len(inputs):
-                raise RuntimeError("target verification must return one logit row per input token")
-            targets = verified.argmax(-1).tolist()
+            if mtp is not None and draft:
+                stats["target_verification_ms"] += (time.perf_counter() - verification_started) * 1000
             accepted = 0
             emitted = []
             for index, draft_token in enumerate(draft):
@@ -175,8 +234,14 @@ def generate_speculative(
             keep_tokens = position + 1 + accepted
             stats["rollback_tokens"] += written_end - keep_tokens
             if keep_tokens < written_end:
+                if mtp is not None:
+                    runner.cache.reject_lookahead(0, keep_tokens, checkpoint)
                 blocks = runner.block_manager.truncate("single", keep_tokens)
             position = keep_tokens
+            if mtp is not None:
+                # Pair each newly emitted token with the target state at its
+                # preceding position. The draft and target use separate KV.
+                mtp_inputs, hidden = emitted, hidden[:len(emitted)]
             stats["accepted_tokens"] += accepted
             budget.update(accepted, len(draft))
             generated.extend(emitted)

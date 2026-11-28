@@ -40,8 +40,6 @@ def marked_range(name, *, nvtx=False, record=True):
 @contextmanager
 def instrument_runtime(runtime, *, nvtx=False, record=True, layers=False):
     """Restore every patched method/function, including on execution errors."""
-    import mini_engine.model.native_qwen3 as model_ops
-
     with ExitStack() as stack:
         def patch(obj, attribute, label):
             original = getattr(obj, attribute)
@@ -70,11 +68,22 @@ def instrument_runtime(runtime, *, nvtx=False, record=True, layers=False):
             for bucket in runtime.graph_manager.buckets.values():
                 patch(bucket, "replay", "engine/graph_buffers_and_replay")
                 patch(bucket, "replay_metadata", "engine/graph_buffers_and_replay")
-        for function in ("embedding_lookup", "rms_norm", "residual_rms_norm", "residual_add",
-                         "silu_and_mul", "apply_rope_backend", "write_kv_cache_batch",
-                         "write_kv_cache_slots", "paged_prefill_attention",
-                         "prefill_attention", "paged_attention"):
-            patch(model_ops, function, "op/" + function)
+        impl = getattr(runtime.model, "ops", None)
+        if impl is not None:
+            for method, label in (
+                ("embedding", "op/embedding_lookup"),
+                ("rms_norm", "op/rms_norm"),
+                ("residual_rms_norm", "op/residual_rms_norm"),
+                ("residual_add", "op/residual_add"),
+                ("silu_and_mul", "op/silu_and_mul"),
+                ("rope", "op/apply_rope"),
+                ("kv_write_batch", "op/write_kv_cache_batch"),
+                ("kv_write_slots", "op/write_kv_cache_slots"),
+                ("attention_prefill_batch", "op/paged_prefill_attention"),
+                ("attention_prefill_dense", "op/prefill_attention"),
+                ("attention_decode", "op/paged_attention"),
+            ):
+                patch(impl, method, label)
         selected = []
         for name, module in runtime.model.named_modules():
             if (hasattr(module, "in_features") and hasattr(module, "out_features")
@@ -159,9 +168,7 @@ def main():
     runner = NativeQwen3Runner.from_pretrained(
         args.model, device=args.device,
         dtype={"fp16": torch.float16, "bf16": torch.bfloat16, "fp32": torch.float32}[args.dtype],
-        prefill_backend=args.prefill_backend, decode_backend="cuda" if is_cuda else "torch",
-        elementwise_backend="cuda" if is_cuda else "torch", data_backend="cuda" if is_cuda else "torch",
-        linear_backend=args.linear_backend, fuse_projections=True, local_files_only=True,
+        fuse_projections=True, local_files_only=True,
         num_blocks=args.num_blocks, block_size=args.block_size,
         quant_backend="dandan" if args.quantization == "int4" else "reference",
         quantization=QuantConfig("int4", "fp16") if args.quantization == "int4" else None,

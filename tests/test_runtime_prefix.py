@@ -27,7 +27,7 @@ def test_prefix_cache_shares_and_lru_releases_blocks():
 
 def make_runtime():
     config = Qwen3Config(31, 16, 32, 1, 2, 1, 8, max_position_embeddings=64)
-    model = NativeQwen3(config, "math", "torch", "torch", "torch").eval()
+    model = NativeQwen3(config).eval()
     manager = BlockManager(32, 4)
     scheduler = Scheduler(manager, max_num_batched_tokens=64)
     cache = model.create_cache(32, 4)

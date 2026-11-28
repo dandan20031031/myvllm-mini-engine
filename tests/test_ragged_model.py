@@ -13,9 +13,7 @@ from mini_engine.model import NativeQwen3, Qwen3Config
 def make_model(*, device="cpu", dtype=torch.float32, cuda=False):
     torch.manual_seed(812)
     config = Qwen3Config(43, 32, 64, 2, 4, 2, 16, max_position_embeddings=32)
-    return NativeQwen3(config, "cuda" if cuda else "math", "cuda" if cuda else "torch",
-        "cuda" if cuda else "torch", "cuda" if cuda else "torch",
-        "cuda" if cuda else "torch").to(device=device, dtype=dtype).eval()
+    return NativeQwen3(config).to(device=device, dtype=dtype).eval()
 
 
 @torch.inference_mode()
@@ -29,8 +27,10 @@ def legacy_forward(model, tokens, cache, blocks, position=0):
     positions = torch.arange(position, position + len(tokens), device=weight.device).float()
     angles = positions[:, None] * frequencies[None, :]
     cos, sin = angles.cos().to(x.dtype).unsqueeze(1), angles.sin().to(x.dtype).unsqueeze(1)
+    if len(tokens) == 1 and position > 0:
+        model.ops.prepare_decode(cache, [list(blocks)], [position + 1])
     for layer_id, layer in enumerate(model.model.layers):
-        x = layer(x, cos, sin, cache, blocks, position, layer_id, model.prefill_backend, model.decode_backend)
+        x = layer(x, cos, sin, cache, blocks, position, layer_id)
     return model.lm_head(model.model.norm(x))
 
 
@@ -185,26 +185,6 @@ def test_b1_selected_single_query_at_nonzero_position_remains_prefill_compatible
     torch.testing.assert_close(actual, expected, atol=2e-5, rtol=2e-5)
 
 
-@pytest.mark.parametrize("backend", ["flash", "dandan"])
-def test_explicit_dense_backend_is_preserved_per_request(monkeypatch, backend):
-    import mini_engine.model.native_qwen3 as implementation
-    from mini_engine.kernels.prefill import prefill_attention
-
-    model = make_model()
-    model.prefill_backend = backend
-    cache = model.create_cache(16, 4)
-    batch = metadata([[1, 2, 3], [4, 5]], [[2], [6]], [0, 0])
-    seen = []
-
-    def record(q, k, v, selected, *, query_start=0):
-        seen.append(selected)
-        return prefill_attention(q, k, v, "math", query_start=query_start)
-
-    monkeypatch.setattr(implementation, "prefill_attention", record)
-    model.forward_prefill_batch(batch, cache)
-    assert seen == [backend] * (batch.batch_size * model.config.num_hidden_layers)
-
-
 CUDA_RAGGED = pytest.mark.skipif(
     os.environ.get("MINI_ENGINE_TEST_CUDA") != "1" or not torch.cuda.is_available(),
     reason="set MINI_ENGINE_TEST_CUDA=1 with CUDA available",
@@ -216,13 +196,6 @@ CUDA_RAGGED = pytest.mark.skipif(
 def test_cuda_ragged_paged_prefix_selected_logits_match_torch(dtype, atol):
     reference = make_model(device="cuda", dtype=dtype)
     model = copy.deepcopy(reference)
-    model.prefill_backend = model.decode_backend = model.data_backend = model.elementwise_backend = "cuda"
-    for layer in model.model.layers:
-        layer.elementwise_backend = layer.self_attn.data_backend = "cuda"
-        layer.self_attn.q_norm.backend = layer.self_attn.k_norm.backend = "cuda"
-        layer.input_layernorm.backend = layer.post_attention_layernorm.backend = "cuda"
-        layer.mlp.elementwise_backend = "cuda"
-    model.model.norm.backend = "cuda"
     cache, reference_cache = model.create_cache(16, 4), reference.create_cache(16, 4)
     tables, starts = [[7, 2, 11], [7, 5]], [4, 4]
     legacy_forward(reference, [1, 2, 3, 4], cache, [7])

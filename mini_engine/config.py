@@ -44,7 +44,7 @@ class QuantConfig:
 
 @dataclass(frozen=True)
 class RunnerConfig:
-    """Native model startup settings shared by chat and HTTP entry points.
+    """Native model startup settings for the command-line entry point.
 
     This validates static combinations without loading weights or compiling
     kernels. Hardware and operator-library checks remain with the runner.
@@ -52,11 +52,6 @@ class RunnerConfig:
     """
 
     BACKENDS: ClassVar[dict[str, tuple[str, ...]]] = {
-        "prefill": ("auto", "flash", "math", "cuda", "dandan"),
-        "decode": ("torch", "cuda"),
-        "elementwise": ("torch", "cuda"),
-        "data": ("torch", "cuda"),
-        "linear": ("torch", "cuda", "dandan", "dandan_cuda"),
         "sampling": ("torch", "cuda"),
         "quant": ("reference", "dandan"),
     }
@@ -66,11 +61,6 @@ class RunnerConfig:
     dtype: Literal["bf16", "fp16", "fp32"] = "bf16"
     num_blocks: int = 256
     block_size: int = 16
-    prefill_backend: str = "auto"
-    decode_backend: str = "torch"
-    elementwise_backend: str = "torch"
-    data_backend: str = "torch"
-    linear_backend: str = "torch"
     sampling_backend: str = "torch"
     quant_backend: str = "reference"
     quantization: QuantConfig | None = None
@@ -78,6 +68,7 @@ class RunnerConfig:
     local_files_only: bool = False
     enable_thinking: bool = False
     use_cuda_graph: bool = False
+    ops_backend: Literal["auto", "dandan"] = "auto"
 
     def __post_init__(self):
         if not self.model_name_or_path or not self.device:
@@ -91,17 +82,14 @@ class RunnerConfig:
         for name, choices in self.BACKENDS.items():
             if getattr(self, name + "_backend") not in choices:
                 raise ValueError(f"unknown {name} backend")
+        if self.ops_backend not in {"auto", "dandan"}:
+            raise ValueError("ops_backend must be auto or dandan")
         cuda = self.device.split(":", 1)[0] == "cuda"
         low_precision = self.dtype in {"fp16", "bf16"}
-        for name in ("prefill", "decode", "elementwise", "data"):
-            if getattr(self, name + "_backend") == "cuda" and not (cuda and low_precision):
-                raise ValueError(f"CUDA {name} requires a CUDA device and FP16/BF16")
-        if (self.linear_backend == "cuda" or self.sampling_backend == "cuda") and not cuda:
-            raise ValueError("CUDA linear/sampling backends require a CUDA device")
-        if self.use_cuda_graph and not (
-            cuda and low_precision and self.decode_backend == "cuda" and self.data_backend == "cuda"
-        ):
-            raise ValueError("--cuda-graph requires CUDA FP16/BF16, --decode-backend cuda and --data-backend cuda")
+        if self.sampling_backend == "cuda" and not cuda:
+            raise ValueError("CUDA sampling backend requires a CUDA device")
+        if self.use_cuda_graph and not (cuda and low_precision):
+            raise ValueError("--cuda-graph requires a CUDA device and FP16/BF16")
         if self.quantization is not None:
             if self.quantization.activation_dtype != self.dtype:
                 raise ValueError("quantization activation dtype must match runner dtype")
@@ -111,10 +99,8 @@ class RunnerConfig:
             if (self.quantization is None or self.quantization.canonical_weight_dtype != "int4"
                     or self.quantization.group_size not in (64, 128)):
                 raise ValueError("dandan quant backend requires INT4 with group size 64 or 128")
-        if (self.linear_backend in {"dandan", "dandan_cuda"}
-                or self.prefill_backend == "dandan" or self.quant_backend == "dandan"):
             if not cuda or self.dtype != "fp16":
-                raise ValueError("dandan backend requires a CUDA device and FP16 weights/activations")
+                raise ValueError("dandan quant backend requires a CUDA device and FP16 weights/activations")
 
     def runner_kwargs(self) -> dict:
         """Translate settings once; preserve the runner's public load API."""
@@ -131,4 +117,5 @@ class RunnerConfig:
             "fuse_projections": self.fuse_projections,
             "quantization": self.quantization,
             "use_cuda_graph": self.use_cuda_graph,
+            "ops_backend": self.ops_backend,
         }

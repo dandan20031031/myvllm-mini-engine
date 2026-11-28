@@ -9,7 +9,6 @@ import torch
 
 from mini_engine.engine.request import GenerationRequest
 from mini_engine.model import NativeQwen3, NativeQwen3Runner, Qwen3Config
-import mini_engine.model.native_qwen3 as model_ops
 
 
 def load_entry(name):
@@ -27,7 +26,7 @@ class Tokenizer:
 
 @pytest.fixture
 def session(monkeypatch):
-    model = NativeQwen3(Qwen3Config(31, 32, 64, 1, 4, 2, 16), "math").eval()
+    model = NativeQwen3(Qwen3Config(31, 32, 64, 1, 4, 2, 16)).eval()
     runner = NativeQwen3Runner(model, Tokenizer(), num_blocks=16, block_size=4, eos_token_ids=[])
     state = SimpleNamespace(runner=runner, runtime=None, events=[])
     create = runner.create_batch_runtime
@@ -100,7 +99,8 @@ def test_native_batch_closes_sessions_on_success_and_each_startup_stage(monkeypa
 
 def test_profiler_restores_instrumentation_before_closing_failed_session(monkeypatch, tmp_path, session):
     entry = load_entry("profile_native_batch")
-    original_op = model_ops.paged_attention
+    impl = session.runner.model.ops
+    original_op = impl.attention_decode.__func__
     calls = 0
 
     def generate(runtime, *args, **kwargs):
@@ -108,7 +108,7 @@ def test_profiler_restores_instrumentation_before_closing_failed_session(monkeyp
         calls += 1
         if calls == 1:
             return {"wall_ms": 1., "steps": 1, "output_tokens": 1, "output_sha256": "warmup"}
-        assert model_ops.paged_attention is not original_op
+        assert "attention_decode" in vars(impl)
         fail_with_live_request(runtime)
 
     create = session.runner.create_batch_runtime
@@ -118,7 +118,8 @@ def test_profiler_restores_instrumentation_before_closing_failed_session(monkeyp
         close = runtime.close
 
         def assert_restored_then_close():
-            assert model_ops.paged_attention is original_op
+            assert "attention_decode" not in vars(impl)
+            assert impl.attention_decode.__func__ is original_op
             assert "decode_step" not in vars(runtime)
             assert "schedule" not in vars(runtime.scheduler)
             close()

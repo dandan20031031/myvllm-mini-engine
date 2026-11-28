@@ -85,9 +85,6 @@ class PrefixCache:
             self.block_manager.unpin(evicted.block_ids)
         return entry
 
-    def find_longest(self, tokens: list[int] | tuple[int, ...]) -> PrefixEntry | None:
-        return self.lookup(tokens)
-
     def evict_until_free(self, minimum_free: int, *, protected_keys=()) -> bool:
         """Drop LRU cache references until allocations can progress.
 

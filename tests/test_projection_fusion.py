@@ -1,8 +1,8 @@
 import pytest
 import torch
 
-from mini_engine.kernels.linear import FusedLinear
 from mini_engine.model import NativeQwen3, Qwen3Config
+from mini_engine.ops import FusedLinear
 
 
 def test_fused_linear_matches_concatenated_linears():
@@ -27,8 +27,8 @@ def test_native_projection_fusion_matches_prefill_and_decode():
         head_dim=8,
         max_position_embeddings=128,
     )
-    reference = NativeQwen3(config, prefill_backend="math")
-    fused = NativeQwen3(config, prefill_backend="math")
+    reference = NativeQwen3(config)
+    fused = NativeQwen3(config)
     fused.load_state_dict(reference.state_dict(), strict=True)
     assert fused.enable_projection_fusion() == 4
     assert fused.projection_fusion_enabled
@@ -48,23 +48,3 @@ def test_native_projection_fusion_matches_prefill_and_decode():
             expected = reference(token, ref_cache, blocks, position=position)
             actual = fused(token, fused_cache, blocks, position=position)
             torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-5)
-
-
-def test_projection_fusion_rejects_quantized_model():
-    config = Qwen3Config(17, 16, 32, 1, 2, 1, 8, max_position_embeddings=32)
-    model = NativeQwen3(config, prefill_backend="math")
-    from mini_engine.config import QuantConfig
-
-    model.quantize(QuantConfig("int8", activation_dtype="fp32", group_size=8))
-    with pytest.raises(ValueError, match="before quantization"):
-        model.enable_projection_fusion()
-
-
-def test_quantization_rejects_fused_model():
-    config = Qwen3Config(17, 16, 32, 1, 2, 1, 8, max_position_embeddings=32)
-    model = NativeQwen3(config, prefill_backend="math")
-    model.enable_projection_fusion()
-    from mini_engine.config import QuantConfig
-
-    with pytest.raises(ValueError, match="cannot be combined"):
-        model.quantize(QuantConfig("int8", activation_dtype="fp32", group_size=8))

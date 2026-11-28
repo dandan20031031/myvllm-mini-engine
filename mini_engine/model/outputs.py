@@ -1,4 +1,4 @@
-"""Generation values shared by native execution and the optional reference runner."""
+"""Native generation results, also re-exported by the reference adapter."""
 
 from dataclasses import dataclass
 

@@ -1,0 +1,72 @@
+{
+  "stage": "P3 short-context greedy acceptance",
+  "date": "2026-11-27",
+  "model": {
+    "repo": "palmfuture/Qwen3.6-35B-A3B-GPTQ-Int4",
+    "revision": "00a66983516f8f8057741221277eed4141c9e431",
+    "topology": "40 layers (30 Gated DeltaNet + 10 gated full attention), 256 routed experts top-8 + 1 shared, GQA 16:2 head_dim 256, partial RoPE 0.25",
+    "quantization": "affine INT4 routed experts, group_size 128, desc_act false, sym true (zeros_offset 1); attention/GDN/shared/norm/embed/lm_head BF16; vision and MTP skipped"
+  },
+  "hardware": {
+    "gpu": "NVIDIA GeForce RTX 5080",
+    "vram_total_gb": 17.07,
+    "system_ram_total_gb": 33.7
+  },
+  "software": {
+    "torch": "2.9.1+cu128",
+    "torch_cuda": "12.8",
+    "transformers": "5.24.1",
+    "ops_contract_version": 4,
+    "ops_sha256": "e62cd70a20a97a2fe29673fbc2c5972d9c20f0bbcec273571cdb0cceeb0b0ea7",
+    "git_commit": "75268308d84161bfe84753305f5a77ff0d0aeac3",
+    "git_dirty": true
+  },
+  "runtime_config": {
+    "activations": "BF16",
+    "execution": "eager, single request, greedy",
+    "expert_slots": 512,
+    "kv_block_size": 16,
+    "kv_num_blocks": 256,
+    "gdn_state_slots": 1,
+    "prefetch": false,
+    "eviction": "LRU residency, no prefetch optimization"
+  },
+  "workload": {
+    "prompt": "The capital of France is",
+    "prompt_tokens": 5,
+    "output_tokens": 48,
+    "warmup": "greedy('Hello', 4) before timed run; manager stats and CUDA peak reset after warmup"
+  },
+  "results": {
+    "load_time_s": 60.0,
+    "ttft_ms": 1128.8,
+    "tpot_ms": 137.5,
+    "tpot_steps": 47,
+    "expert_hit_rate_pct": 45.0,
+    "expert_hits": 7274,
+    "expert_misses": 8885,
+    "rounds": 1920,
+    "h2d_gb": 15.722,
+    "peak_vram_gb": 5.98,
+    "vram_allocated_gb": 5.80,
+    "process_rss_gb": 12.61,
+    "system_avail_ram_gb_after": 9.85
+  },
+  "quality": {
+    "generated_sample": " Paris, a city renowned for its rich history, vibrant culture, and iconic landmarks. Situated on the banks of the Seine River, Paris has been a major center for art, fashion, gastronomy, and culture for centuries. It is",
+    "assessment": "coherent, factual greedy continuation; INT4 offload path produces correct text on real weights"
+  },
+  "verification": {
+    "test_suite": "214 passed, 15 skipped",
+    "offload_parity": "full-resident vs offload bit-exact (atol 0) across hit/miss/rounds/reuse/batch/close, CPU+CUDA",
+    "loader_roundtrip": "synthetic GPTQ checkpoint loads and matches dequantized dense reference within 0.02",
+    "p1_hf_parity": "teacher-forced logits within atol 0.008 on CPU+CUDA"
+  },
+  "limitations": [
+    "eager only; CUDA Graph for the hybrid model is deferred",
+    "TPOT dominated by expert cold-miss H2D (45% hit rate with 512 slots); prefetch and eviction tuning are the measured next optimization, not yet applied",
+    "single request; batch decode and scheduler/CLI integration (P3 task 6) pending",
+    "TTFT includes cold prefill offload; short 5-token prompt only, not a long-context claim",
+    "performance figures are exploratory single-run samples, not a published speedup"
+  ]
+}

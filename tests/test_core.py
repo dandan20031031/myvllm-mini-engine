@@ -3,8 +3,7 @@ import torch
 from mini_engine.cache.block_manager import BlockManager
 from mini_engine.engine.request import GenerationRequest, RequestState
 from mini_engine.engine.scheduler import Scheduler
-from mini_engine.kernels.fallback import rms_norm
-from mini_engine.sampling import sample_next_token
+from mini_engine.ops import resolve_ops
 
 
 def test_block_manager_grows_and_releases():
@@ -31,9 +30,10 @@ def test_scheduler_admits_prefill_then_decode():
     assert manager.free_blocks == 8
 
 
-def test_fallback_ops_and_greedy_sampling():
+def test_dandan_ops_and_greedy_sampling_on_cpu():
+    impl = resolve_ops()
     x = torch.ones(2, 4)
-    y = rms_norm(x, torch.ones(4))
+    y = impl.rms_norm(x, torch.ones(4), 1e-6)
     assert torch.allclose(y, torch.ones_like(y), atol=1e-5)
     logits = torch.tensor([[1.0, 5.0, 2.0]])
-    assert sample_next_token(logits).item() == 1
+    assert impl.sample(logits).item() == 1

@@ -150,8 +150,6 @@ def main():
     source_start = source_metadata(extra_files=(__file__,))
     runner = NativeQwen3Runner.from_pretrained(
         args.model, device=args.device, dtype=torch.float16,
-        prefill_backend=args.prefill_backend, decode_backend="cuda",
-        elementwise_backend="cuda", data_backend="cuda", linear_backend=args.linear_backend,
         sampling_backend=args.sampling_backend, fuse_projections=args.fuse_projections,
         num_blocks=args.num_blocks, block_size=args.block_size, local_files_only=True,
     )

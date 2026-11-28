@@ -70,9 +70,7 @@ def main():
                 torch.cuda.empty_cache()
         native = NativeQwen3Runner.from_pretrained(
             args.model, device=args.device, dtype=dtype,
-            prefill_backend=args.prefill_backend, decode_backend=args.decode_backend,
-            elementwise_backend=args.elementwise_backend, data_backend=args.data_backend,
-            linear_backend=args.linear_backend, local_files_only=args.local_files_only,
+            local_files_only=args.local_files_only,
         )
         for check, prompt in zip(output["checks"], prompts):
             result = native.generate_incremental(prompt, args.max_new_tokens)

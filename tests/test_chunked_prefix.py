@@ -9,13 +9,13 @@ from mini_engine.cache import BlockManager, PrefixCache
 from mini_engine.engine.request import GenerationRequest, RequestState
 from mini_engine.engine.runtime import NativeBatchRuntime
 from mini_engine.engine.scheduler import Scheduler
-from mini_engine.kernels.prefill import prefill_attention
 from mini_engine.model import NativeQwen3, Qwen3Config
+from dandan_ops import flash_attention
 
 
 def make_runtime(*, blocks=32, block_size=4, chunk=None, budget=64, prefix=True, cache=None):
     torch.manual_seed(231)
-    model = NativeQwen3(Qwen3Config(41, 32, 64, 2, 4, 2, 8, max_position_embeddings=128), "math").eval()
+    model = NativeQwen3(Qwen3Config(41, 32, 64, 2, 4, 2, 8, max_position_embeddings=128)).eval()
     manager = BlockManager(blocks, block_size)
     scheduler = Scheduler(manager, budget)
     runtime = NativeBatchRuntime(model, scheduler, model.create_cache(blocks, block_size),
@@ -42,9 +42,9 @@ def test_suffix_attention_uses_absolute_causal_positions():
     scores = q @ expanded_k.transpose(-1, -2) / 8 ** 0.5
     visible = torch.arange(8)[None, :] <= torch.arange(5, 8)[:, None]
     expected = scores.masked_fill(~visible, float("-inf")).softmax(-1) @ expanded_v
-    torch.testing.assert_close(prefill_attention(q, k, v, "math", query_start=5), expected)
+    torch.testing.assert_close(flash_attention(q, k, v, causal=True, query_start=5, backend="torch"), expected)
     with pytest.raises(ValueError, match="query_start"):
-        prefill_attention(q, k, v, "math", query_start=6)
+        flash_attention(q, k, v, causal=True, query_start=6, backend="torch")
 
 
 def test_native_suffix_chunks_match_full_logits_and_keep_decode_paged(monkeypatch):
@@ -282,17 +282,15 @@ def test_prefill_failure_aborts_reserved_work_and_releases_private_pages():
 
 
 def test_mixed_request_sampling_parameters_apply_during_batch_decode(monkeypatch):
-    import mini_engine.engine.runtime as runtime_module
-
     runtime = make_runtime(prefix=False)
     first = GenerationRequest("greedy", [1, 2, 3], max_new_tokens=2)
     second = GenerationRequest("sample", [4, 5, 6], max_new_tokens=2, temperature=0.7, top_k=1)
     calls = []
-    original = runtime_module.sample_next_token
+    original = runtime.ops.sample
     def track(logits, temperature=0., top_k=0, top_p=1., **kwargs):
         calls.append((temperature, top_k, top_p))
         return original(logits, temperature, top_k, top_p, **kwargs)
-    monkeypatch.setattr(runtime_module, "sample_next_token", track)
+    monkeypatch.setattr(runtime.ops, "sample", track)
     finish(runtime, first, second)
     assert calls == [(0., 0, 1.), (0.7, 1, 1.), (0., 0, 1.), (0.7, 1, 1.)]
 
@@ -314,10 +312,10 @@ def test_truncate_releases_only_trailing_request_references():
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_cuda_rectangular_gqa_suffix_attention_matches_offset_math(dtype):
     torch.manual_seed(233)
-    q = torch.randn(1, 4, 3, 16, device="cuda", dtype=dtype)
-    k, v = torch.randn(1, 2, 11, 16, device="cuda", dtype=dtype), torch.randn(1, 2, 11, 16, device="cuda", dtype=dtype)
-    expected = prefill_attention(q, k, v, "math", query_start=8)
-    actual = prefill_attention(q, k, v, "cuda", query_start=8)
+    q = torch.randn(1, 4, 3, 64, device="cuda", dtype=dtype)
+    k, v = torch.randn(1, 2, 11, 64, device="cuda", dtype=dtype), torch.randn(1, 2, 11, 64, device="cuda", dtype=dtype)
+    expected = flash_attention(q, k, v, causal=True, query_start=8, backend="torch")
+    actual = flash_attention(q, k, v, causal=True, query_start=8, backend="cuda")
     torch.testing.assert_close(actual, expected, atol=0.025 if dtype == torch.bfloat16 else 0.004, rtol=0.02)
 
 
@@ -327,7 +325,7 @@ def test_cuda_rectangular_gqa_suffix_attention_matches_offset_math(dtype):
 def test_native_cuda_multi_token_suffix_matches_full_prefill(dtype):
     torch.manual_seed(234)
     config = Qwen3Config(41, 32, 64, 2, 4, 2, 16, max_position_embeddings=64)
-    model = NativeQwen3(config, "cuda", "cuda", "cuda", "cuda", "cuda").cuda().to(dtype).eval()
+    model = NativeQwen3(config).cuda().to(dtype).eval()
     full, suffix = model.create_cache(8, 4), model.create_cache(8, 4)
     ids = torch.tensor([1, 3, 7, 5, 9, 2, 11, 4, 8], device="cuda")
     blocks = [6, 1, 4, 0]

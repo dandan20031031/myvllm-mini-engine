@@ -17,7 +17,7 @@ class Tokenizer:
 def tiny_runner():
     torch.manual_seed(991)
     config = Qwen3Config(31, 32, 64, 2, 4, 2, 16, max_position_embeddings=64)
-    model = NativeQwen3(config, "math").eval()
+    model = NativeQwen3(config).eval()
     return NativeQwen3Runner(model, Tokenizer(), num_blocks=16, block_size=4, eos_token_ids=[])
 
 

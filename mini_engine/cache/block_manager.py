@@ -37,6 +37,9 @@ class BlockManager:
             raise ValueError("token_count cannot be negative")
         return (token_count + self.block_size - 1) // self.block_size
 
+    def owns(self, request_id: str) -> bool:
+        return request_id in self._owned
+
     def can_allocate(self, token_count: int) -> bool:
         return self.blocks_required(token_count) <= self.free_blocks
 

@@ -14,6 +14,8 @@ def test_graph_shape_bucket_selection_cpu():
     manager = DecodeGraphManager(FakeModel(), FakeCache(), batch_sizes=(1, 2, 4), block_buckets=(8, 16))
     assert manager.shape_for(1, 3) == GraphShape(1, 8)
     assert manager.shape_for(3, 9) == GraphShape(4, 16)
+    exact = DecodeGraphManager(FakeModel(), FakeCache(), batch_sizes=(1, 2, 3, 4), block_buckets=(8, 16))
+    assert exact.shape_for(3, 9) == GraphShape(3, 16)
     with pytest.raises(ValueError):
         manager.shape_for(5, 9)
 
@@ -35,7 +37,7 @@ def test_runner_graph_padding_capacity_is_in_physical_blocks():
     class TinyTokenizer:
         eos_token_id = None
 
-    model = NativeQwen3(Qwen3Config(17, 16, 32, 1, 2, 1, 8), "math")
+    model = NativeQwen3(Qwen3Config(17, 16, 32, 1, 2, 1, 8))
     runner = NativeQwen3Runner(model, TinyTokenizer(), num_blocks=32, block_size=4)
     class FakeGraphManager:
         block_buckets = (8,)

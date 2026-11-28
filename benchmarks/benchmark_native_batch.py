@@ -99,11 +99,6 @@ def run_mode(args, use_cuda_graph: bool):
         args.model,
         device=args.device,
         dtype=dtype,
-        prefill_backend=args.prefill_backend,
-        decode_backend=args.decode_backend,
-        elementwise_backend=args.elementwise_backend,
-        data_backend=args.data_backend,
-        linear_backend=args.linear_backend,
         num_blocks=args.num_blocks,
         block_size=args.block_size,
         local_files_only=args.local_files_only,
@@ -121,7 +116,7 @@ def run_mode(args, use_cuda_graph: bool):
         )
         runtime = runner.create_batch_runtime(
             use_cuda_graph=use_cuda_graph,
-            graph_batch_sizes=(1, 2, 4, 8, 16),
+            graph_batch_sizes=tuple(getattr(args, "graph_batch_sizes", (1, 2, 4, 8, 16))),
             graph_block_buckets=(8, 16, 32, 64),
         )
         runtime.enable_prefix_cache = args.prefix_cache == "enabled"
@@ -138,6 +133,11 @@ def run_mode(args, use_cuda_graph: bool):
         )
         payload = {
             "mode": "cuda_graph" if use_cuda_graph else "eager",
+            "graph_batch_sizes": list(getattr(args, "graph_batch_sizes", (1, 2, 4, 8, 16))),
+            "captured_graph_shapes": [
+                {"batch_size": shape.batch_size, "max_blocks": shape.max_blocks, "captured": bucket.captured}
+                for shape, bucket in runtime.graph_manager.buckets.items()
+            ] if runtime.graph_manager is not None else [],
             "model": args.model,
             "gpu": torch.cuda.get_device_name(0) if torch.cuda.is_available() else None,
             "pytorch": torch.__version__,
@@ -207,6 +207,8 @@ def main():
     parser.add_argument("--max-new-tokens", type=int, default=32)
     parser.add_argument("--warmup", type=int, default=1)
     parser.add_argument("--repetitions", type=int, default=3)
+    parser.add_argument("--graph-batch-sizes", type=int, nargs="+", default=[1, 2, 4, 8, 16],
+                        help="Decode Graph batch buckets; include exact common batch sizes to test padding overhead")
     parser.add_argument("--decode-backend", choices=["torch", "cuda"], default="cuda")
     parser.add_argument("--elementwise-backend", choices=["torch", "cuda"], default="cuda")
     parser.add_argument("--data-backend", choices=["torch", "cuda"], default="cuda")
@@ -232,6 +234,9 @@ def main():
         ]
     if args.max_new_tokens <= 0 or args.warmup < 0 or args.repetitions <= 0:
         raise SystemExit("max-new-tokens > 0, warmup >= 0 and repetitions > 0 are required")
+    if any(size <= 0 for size in args.graph_batch_sizes) or max(args.graph_batch_sizes) < len(args.prompts):
+        raise SystemExit("positive graph buckets must cover the request batch")
+    args.graph_batch_sizes = sorted(set(args.graph_batch_sizes))
     if args.local_files_only and not Path(args.model).is_dir():
         raise SystemExit("local model directory is missing; benchmark not run")
     if args.quantization == "none" and args.quant_backend != "reference":

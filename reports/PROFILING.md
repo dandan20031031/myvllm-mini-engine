@@ -52,22 +52,18 @@ Set-Location -LiteralPath 'D:\dandan123\dandan\myvllm'
 
 `operators.txt`先看Self CPU、调用次数与Self Device；`trace.json`可在[Perfetto](https://ui.perfetto.dev)通过Open trace file打开，查看CPU线程、CUDA API、GPU stream和memcpy。`--layers`主要用于eager：已经capture的Graph replay不再执行Python层循环。
 
-后端消融：
+后端消融（算子已统一到 dandan_ops，旧的 `--prefill-backend`/`--linear-backend` 选择不再生效）：
 
 ```powershell
-# 仅换Flash prefill，保留cuBLAS Linear
+# eager 与 Graph 对比
 .\.venv\Scripts\python benchmarks\profile_native_batch.py --dtype fp16 `
-  --prefill-backend dandan --cuda-graph --output-dir build\profiles\flash_graph
+  --ops-backend dandan --cuda-graph --output-dir build\profiles\graph
 
-# 另测dandan Linear，比较op/linear和GPU GEMM/GEMV
+# 按层标注，观察 op/linear 与 attention/norm 的占比
 .\.venv\Scripts\python benchmarks\profile_native_batch.py --dtype fp16 `
-  --linear-backend dandan --prefill-backend dandan --layers `
-  --output-dir build\profiles\dandan_eager
+  --ops-backend dandan --layers --output-dir build\profiles\eager_layers
 
-# W4A16（与FP16质量/存储分开比较）
-.\.venv\Scripts\python benchmarks\profile_native_batch.py --dtype fp16 `
-  --prefill-backend dandan --quantization int4 --cuda-graph `
-  --output-dir build\profiles\w4_graph
+# W4A16：dandan_ops 的 QuantizedLinear 仍为 NotImplementedError，实现后再加入对比
 ```
 
 短/长prompt、batch1/4、eager/Graph分别采集。长prompt多并发需要相应增加`--num-blocks`；比如batch4/prompt2048可用1024页。`--prefill-chunk-size`用于区分整段prefill与分块调度。profiling定位后回到无插桩benchmark验证收益。
@@ -102,3 +98,20 @@ ncu --set basic --kernel-name 'regex:.*attention_vector128.*' `
 Compute看DRAM/SM throughput、memory访问、occupancy、寄存器和warp stall。先定位哪个kernel、再分析瓶颈；本阶段没有在本机采集Compute硬件counter，不能据此给出实测带宽/occupancy。
 
 官方参考：[PyTorch Profiler](https://docs.pytorch.org/docs/2.9/profiler.html)、[Nsight Systems CUDA Graph与capture range](https://docs.nvidia.com/nsight-systems/UserGuide/index.html#cuda-graph-trace)、[Nsight Compute](https://docs.nvidia.com/nsight-compute/NsightComputeCli/index.html)。
+
+## Qwen3.6 单卡性能结项
+
+2026-11-28 在 RTX 5080 上验证 Qwen3.6-35B-A3B GPTQ INT4（group-128、BF16 激活）。PyTorch 2.9.1+cu128、dandan_ops v4、24 CPU 线程、2,560 专家槽、256 个 KV 页。短提示为 5 token，greedy 生成 48 token，从清空专家缓存开始。下表为每种路径两次预热后无插桩运行的 TPOT 均值。
+
+| 路径 | 原版（ms/token） | GPU 查槽与命中入图（ms/token） |
+|---|---:|---:|
+| 普通 Graph | 36.80 | 33.55 |
+| MTP + Graph | 25.24 | 26.44 |
+
+四种路径的输出 token 一致。开启实验前后，专家命中、搬运字节和 MTP 接受统计一致。MTP 基线接受 21/25 个 draft token。结项基线用 `--cuda-graph --speculative mtp --expert-slots 2560`。普通 Graph 可用 `--overlap-expert-decode` 复测实验路径。完整 CUDA 回归启用 `MINI_ENGINE_TEST_CUDA=1`，249 项通过，2 个 Transformers 弃用警告。
+
+Nsight Systems 的 MTP 基线 decode 窗口为 1,229 ms。进程的 kernel、memcpy、memset 均未活动的区间累计 677 ms，其中图外 `moe/routed` 范围重合 545 ms，图段窗口内空闲 6.9 ms。重合时间用于定位开销，实际能省多少需要 A/B。普通 Graph 的实验路径将每层路由回传从 1,028 B 缩至 32 B，decode 期间仍回传 1,880 次。采集窗口内未观察到专家权重 H2D 与计算 kernel 重叠。
+
+本阶段到此结束。decode 若要继续降延迟，优先评估能减少实际缺失或逐层交接的改动，例如缩减专家槽占用、低开销补载或更大的显存预算。长提示优化需要单独测 TTFT，2,048-token 的冷 prefill 搬运了约 16.1 GB 专家权重。混合状态 Prefix 快照适用于重复长前缀场景，需要独立测命中和状态内存成本。
+
+本机原始采集及脚本在 `build/profiles/qwen36_expert_overlap_20261128/`。无插桩样本和算子库指纹见 `serial_timings.json`、`graphed_timings.json`，空档统计见对应的 `*_bubbles.json`，时间线见 `serial.nsys-rep` 和 `graphed.nsys-rep`。

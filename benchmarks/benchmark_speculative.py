@@ -103,9 +103,7 @@ def main():
         runner = NativeQwen3Runner.from_pretrained(
             args.model, device=args.device,
             dtype={"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}[args.dtype],
-            prefill_backend=args.prefill_backend, decode_backend=args.decode_backend,
-            elementwise_backend=args.elementwise_backend, data_backend=args.data_backend,
-            linear_backend=args.linear_backend, local_files_only=True,
+            local_files_only=True,
             fuse_projections=args.fuse_projections,
             quant_backend=args.quant_backend,
             quantization=QuantConfig("int4", args.dtype, args.quant_group_size) if args.quantization == "int4" else None,

@@ -5,19 +5,16 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "mini-engine"
 version = "0.1.0"
-description = "A Windows-native Qwen3 inference engine with paged KV, CUDA graphs and HTTP serving"
+description = "A single-GPU Qwen text inference engine for Windows with paged KV and CUDA Graphs"
 license = {file = "LICENSE"}
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = ["torch>=2.5"]
 
 [project.optional-dependencies]
-model = ["transformers>=4.51,<5", "safetensors>=0.4"]
+model = ["transformers>=4.51,<6", "safetensors>=0.4"]
 dev = ["pytest>=8"]
-cuda = ["ninja>=1.11"]
-
-[tool.setuptools.package-data]
-"mini_engine.kernels" = ["csrc/*.cpp", "csrc/*.cu"]
+cuda = []
 
 [tool.setuptools.packages.find]
 include = ["mini_engine*"]

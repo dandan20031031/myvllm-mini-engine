@@ -1,22 +1,19 @@
-"""Full local-model correctness checks for chunks, prefix reuse, graphs and HTTP.
+"""Full local-model correctness checks for chunks, prefix reuse and graphs.
 
 Load model weights once and give each experiment a fresh runner/KV allocator.
-This is a validation script: it intentionally reports no throughput, TPOT or
-HTTP TTFT, and does not treat graph capture as steady-state service latency.
+This is a validation script: it intentionally reports no throughput or TPOT,
+and does not treat graph capture as steady-state service latency.
 """
 
 from __future__ import annotations
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager, ExitStack
 import gc
 import json
 from pathlib import Path
 import sys
-import threading
 import traceback
-import urllib.request
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -47,7 +44,6 @@ def parser():
     result.add_argument("--token-budget", type=int, default=128)
     result.add_argument("--max-new-tokens", type=int, default=8)
     result.add_argument("--skip-graphs", action="store_true", help="Run correctness checks on CPU or without graph capture")
-    result.add_argument("--http-smoke", action="store_true", help="Also send concurrent JSON and SSE requests to an ephemeral loopback port")
     result.add_argument("--output", type=Path, default=ROOT / "benchmarks" / "results" / "system_extensions_validation.json")
     return result
 
@@ -232,72 +228,6 @@ def validate_graphs(base, args, ids):
     return {"passed": True, "comparisons": rows}
 
 
-def validate_http(base, args):
-    from mini_engine.server import ChatHTTPServer, InferenceService
-
-    with ExitStack() as resources:
-        runner = resources.enter_context(closing(fresh_runner(base, args)))
-        service = InferenceService(runner, model_name="validation-qwen3", request_timeout=180,
-                                   max_new_tokens=args.max_new_tokens, use_cuda_graph=False,
-                                   enable_prefix_cache=True, prefill_chunk_size=args.chunk_size,
-                                   max_num_batched_tokens=args.token_budget)
-        resources.callback(service.close, timeout=30)
-        service.start()
-        server = ChatHTTPServer(("127.0.0.1", 0), service)
-        resources.callback(server.server_close)
-        thread = threading.Thread(target=server.serve_forever, name="validation-http", daemon=True)
-        thread.start()
-        resources.callback(thread.join, 10)
-        resources.callback(server.shutdown)
-        url = f"http://127.0.0.1:{server.server_port}/v1/chat/completions"
-
-        def request(stream):
-            payload = {"model": "validation-qwen3", "messages": [{"role": "user", "content": "Explain what a KV cache stores in one sentence."}],
-                       "max_tokens": args.max_new_tokens, "temperature": 0, "stream": stream}
-            if stream:
-                payload["stream_options"] = {"include_usage": True}
-            wire = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"), headers={"Content-Type": "application/json"})
-            with urllib.request.urlopen(wire, timeout=240) as response:
-                require(response.status == 200, "HTTP validation request was unsuccessful")
-                if not stream:
-                    result = json.load(response)
-                    usage = result["usage"]
-                    text = result["choices"][0]["message"]["content"]
-                    finish_reason = result["choices"][0]["finish_reason"]
-                else:
-                    events, done, text, usage, finish_reason = [], False, "", None, None
-                    for line in response:
-                        line = line.decode("utf-8").strip()
-                        if not line.startswith("data: "):
-                            continue
-                        value = line[6:]
-                        if value == "[DONE]":
-                            done = True
-                            break
-                        event = json.loads(value)
-                        require("error" not in event, "SSE returned an error event")
-                        events.append(event)
-                        if event.get("usage") is not None:
-                            usage = event["usage"]
-                        for choice in event.get("choices", []):
-                            text += choice.get("delta", {}).get("content", "")
-                            finish_reason = choice.get("finish_reason") or finish_reason
-                    require(done and events, "SSE omitted its final DONE marker or content events")
-                    require(usage is not None, "SSE include_usage omitted token accounting")
-            require(usage["completion_tokens"] == args.max_new_tokens, "HTTP completion token count differs from emitted fixed-length output")
-            require(usage["prompt_tokens"] > 0 and usage["total_tokens"] == usage["prompt_tokens"] + usage["completion_tokens"], "invalid HTTP usage accounting")
-            require(isinstance(text, str) and finish_reason == "length", "HTTP output lacks text or a normal length finish")
-            return {"stream": stream, "usage": usage, "text": text, "finish_reason": finish_reason}
-
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            futures = [pool.submit(request, stream) for stream in (False, True)]
-            outputs = [future.result() for future in futures]
-    require(not thread.is_alive() and not service.healthy, "HTTP worker/server did not shut down")
-    require(runner.block_manager.used_blocks == 0, "HTTP service leaked request/cache/scratch page references")
-    return {"passed": True, "requests": outputs, "used_blocks_after_service_close": 0,
-            "timing_scope": "correctness-only; no HTTP TTFT or engine throughput measured"}
-
-
 def main():
     args = parser().parse_args()
     if min(args.block_size, args.num_blocks, args.prompt_length, args.chunk_size, args.token_budget, args.max_new_tokens) <= 0:
@@ -317,8 +247,6 @@ def main():
         with ExitStack() as resources:
             base = NativeQwen3Runner.from_pretrained(
                 args.model, device=args.device, dtype={"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}[args.dtype],
-                prefill_backend=args.prefill_backend, decode_backend=args.decode_backend,
-                elementwise_backend=args.elementwise_backend, data_backend=args.data_backend, linear_backend=args.linear_backend,
                 sampling_backend=args.sampling_backend, num_blocks=args.num_blocks, block_size=args.block_size,
                 local_files_only=True, fuse_projections=args.fuse_projections,
                 quantization=QuantConfig("int4", activation_dtype=args.dtype, group_size=args.quant_group_size) if args.quantization == "int4" else None,
@@ -341,8 +269,6 @@ def main():
             else:
                 require(str(args.device).startswith("cuda"), "graph validation requires CUDA; use --skip-graphs for CPU")
                 payload["checks"]["graphs"] = validate_graphs(base, args, ids)
-            if args.http_smoke:
-                payload["checks"]["http_sse"] = validate_http(base, args)
             payload["backend_report_end"] = base.model.backend_report()
             require(payload["backend_report_start"] == payload["backend_report_end"], "backend/library fingerprint changed during validation")
             payload["passed"] = True

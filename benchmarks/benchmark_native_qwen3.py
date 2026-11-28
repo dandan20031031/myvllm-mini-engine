@@ -54,9 +54,7 @@ def main():
     prompts = args.prompts or ["用一句话解释 KV Cache。", "解释 continuous batching。"]
     runner = NativeQwen3Runner.from_pretrained(
         args.model, device=args.device, dtype=dtype,
-        prefill_backend=args.prefill_backend, decode_backend=args.decode_backend,
-        elementwise_backend=args.elementwise_backend, data_backend=args.data_backend,
-        linear_backend=args.linear_backend, local_files_only=args.local_files_only,
+        local_files_only=args.local_files_only,
         fuse_projections=args.fuse_projections,
         use_cuda_graph=args.cuda_graph,
     )

@@ -10,7 +10,7 @@ from mini_engine.model import NativeQwen3, NativeQwen3Runner, Qwen3Config
 def make_runner():
     torch.manual_seed(431)
     model = NativeQwen3(Qwen3Config(71, 32, 64, 2, 4, 2, 8,
-                                  max_position_embeddings=128), "math").eval()
+                                  max_position_embeddings=128)).eval()
     return NativeQwen3Runner(model, None, num_blocks=40, block_size=4, eos_token_ids=[])
 
 

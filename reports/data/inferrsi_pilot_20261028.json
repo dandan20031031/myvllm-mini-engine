@@ -1,0 +1,646 @@
+{
+  "schema_version": 1,
+  "recorded_at": "2026-10-29T00:00:24.864387+08:00",
+  "kind": "InferRSI real GPU configuration pilot",
+  "campaigns": [
+    {
+      "experiment": "page_size",
+      "hypothesis": "Larger KV pages reduce block-table/metadata overhead in warmed batch generation.",
+      "plan": "build/inferrsi/20261028-235235-341438/plan.json",
+      "plan_sha256": "f6820f55985632b5031d5f6eccf46037441cf820ee1f8671abb545b39ea0d247",
+      "receipt_sha256": "cc6615e72cd34f5752a8b2c1c7b8653a653b62f872a6ca3b62e8d84ff94d304c",
+      "run_dir": "build/inferrsi/20261028-235235-341438/runs/20261028T155236Z-f0b4bfc345",
+      "evaluation": {
+        "verdict": "FAIL",
+        "reasons": [
+          "measured gain -1.78189% must be positive and meet 5% threshold"
+        ],
+        "metric_key": "metrics.latency_ms",
+        "metric_unit": "ms",
+        "comparison_scope": "warmed_batch_generation",
+        "direction": "minimize",
+        "min_improvement_pct": 5.0,
+        "baseline": {
+          "values": [
+            192.4706000063452,
+            198.60560000233818,
+            196.48189999861643
+          ],
+          "median": 196.48189999861643,
+          "min": 192.4706000063452,
+          "max": 198.60560000233818,
+          "range_pct_of_median": 3.1224250152488273,
+          "excluded_trials": 0
+        },
+        "candidate": {
+          "values": [
+            195.90990000142483,
+            202.97669999854406,
+            199.98299999861047
+          ],
+          "median": 199.98299999861047,
+          "min": 195.90990000142483,
+          "max": 202.97669999854406,
+          "range_pct_of_median": 3.5337003631150323,
+          "excluded_trials": 0
+        },
+        "improvement_pct": -1.7818944136934207,
+        "measurement_method": "Alternating AB/BA sequential trials; median and range are descriptive only.",
+        "quality_contract": "Exit zero covers only the supplied validation command; inspect its logs and coverage.",
+        "source_integrity": {
+          "verified": true,
+          "reason": "Git source snapshots unchanged",
+          "command_checks": 7
+        },
+        "statistical_significance": "not established"
+      },
+      "model_files_unchanged": true,
+      "model_files_sha256": {
+        "config.json": "660db3b73d788119c04535e48cf9be5f55bc3100841a718637ae695b442f27dd",
+        "generation_config.json": "2325da0f15bb848e018c5ae071b7943332e9f871d6b60e2ed22ca97d4cb993d2",
+        "merges.txt": "8831e4f1a044471340f7c0a83d7bd71306a5b867e95fd870f74d0c5308a904d5",
+        "model.safetensors": "f47f71177f32bcd101b7573ec9171e6a57f4f4d31148d38e382306f42996874b",
+        "tokenizer.json": "aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4",
+        "tokenizer_config.json": "d5d09f07b48c3086c508b30d1c9114bd1189145b74e982a265350c923acd8101",
+        "vocab.json": "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910"
+      },
+      "sides": {
+        "baseline": {
+          "block_size": 16,
+          "num_blocks": 512
+        },
+        "candidate": {
+          "block_size": 256,
+          "num_blocks": 32
+        }
+      },
+      "outer_repetitions": 3,
+      "warmup_per_process": 2,
+      "inner_repetitions": 5,
+      "fixed_workload": {
+        "prompts": [
+          "Explain KV Cache in one sentence.",
+          "Explain continuous batching in one sentence.",
+          "Explain CUDA Graph in one sentence."
+        ],
+        "max_new_tokens": 64,
+        "ignore_eos": true,
+        "prefix_cache": "disabled",
+        "seed": 28
+      },
+      "quality": {
+        "passed": true,
+        "cross_trial_output_match": true,
+        "fixed_output_tokens_per_request": [
+          64,
+          64,
+          64
+        ],
+        "output_digest": "3466dcf56749c1c16bbe22a4c74cedaca4b861564922a4a670949ab2ef0044df",
+        "system_checks": {
+          "baseline": {
+            "chunked_prefill": true,
+            "prefix_cache": true,
+            "graphs": true
+          },
+          "candidate": {
+            "chunked_prefill": true,
+            "prefix_cache": true,
+            "graphs": true
+          }
+        }
+      },
+      "trials": {
+        "baseline": [
+          {
+            "file": "build/inferrsi/20261028-235235-341438/runs/20261028T155236Z-f0b4bfc345/baseline/trial-001/result.json",
+            "sha256": "816521307804cf8f593c4ae56a2293cad980fe7484305ba4a3046ec1c914ad39",
+            "median_total_ms": 192.4706000063452,
+            "median_tokens_per_second": 997.5549512168109,
+            "inner_samples_total_ms": [
+              192.4706000063452,
+              191.5454000045429,
+              190.784899998107,
+              194.94030000350904,
+              199.04439999663737
+            ],
+            "captured_graph_shapes": null,
+            "repeat_output_token_match": true,
+            "prompt_token_digest": "d86317ff9cdc52f6301f9c17f379e490f74b7d4ebfed687fb17d2265710b7765"
+          },
+          {
+            "file": "build/inferrsi/20261028-235235-341438/runs/20261028T155236Z-f0b4bfc345/baseline/trial-002/result.json",
+            "sha256": "5d94e866525e22cbb186fe88a2f85a639bf1a4dbbbbb01a16792508be24deb03",
+            "median_total_ms": 198.60560000233818,
+            "median_tokens_per_second": 966.74011204991,
+            "inner_samples_total_ms": [
+              200.72379999328405,
+              198.60560000233818,
+              199.61480000347365,
+              198.32169999426696,
+              191.86189999891212
+            ],
+            "captured_graph_shapes": null,
+            "repeat_output_token_match": true,
+            "prompt_token_digest": "d86317ff9cdc52f6301f9c17f379e490f74b7d4ebfed687fb17d2265710b7765"
+          },
+          {
+            "file": "build/inferrsi/20261028-235235-341438/runs/20261028T155236Z-f0b4bfc345/baseline/trial-003/result.json",
+            "sha256": "90e05a113f96a96d0fac398e52900ddf2981884d621e149cbc29e6112a53c178",
+            "median_total_ms": 196.48189999861643,
+            "median_tokens_per_second": 977.1892474642805,
+            "inner_samples_total_ms": [
+              195.95010000193724,
+              202.07289999962086,
+              203.1801999983145,
+              196.48189999861643,
+              191.74510000448208
+            ],
+            "captured_graph_shapes": null,
+            "repeat_output_token_match": true,
+            "prompt_token_digest": "d86317ff9cdc52f6301f9c17f379e490f74b7d4ebfed687fb17d2265710b7765"
+          }
+        ],
+        "candidate": [
+          {
+            "file": "build/inferrsi/20261028-235235-341438/runs/20261028T155236Z-f0b4bfc345/candidate/trial-001/result.json",
+            "sha256": "d4e112cd18abd11a3c6c5fa3aeffeaf084055b4626fcf60c10e96e4d6887ce35",
+            "median_total_ms": 195.90990000142483,
+            "median_tokens_per_second": 980.0423561984545,
+            "inner_samples_total_ms": [
+              195.40199999755714,
+              195.90990000142483,
+              202.4801999941701,
+              193.7090999999782,
+              196.1228999934974
+            ],
+            "captured_graph_shapes": null,
+            "repeat_output_token_match": true,
+            "prompt_token_digest": "d86317ff9cdc52f6301f9c17f379e490f74b7d4ebfed687fb17d2265710b7765"
+          },
+          {
+            "file": "build/inferrsi/20261028-235235-341438/runs/20261028T155236Z-f0b4bfc345/candidate/trial-002/result.json",
+            "sha256": "11de3c5d3e387baed59b05558f07454a35e16a1a26ba063940decdbb38226e93",
+            "median_total_ms": 202.97669999854406,
+            "median_tokens_per_second": 945.9213791601559,
+            "inner_samples_total_ms": [
+              204.6145999993314,
+              197.8612999955658,
+              204.58050000161165,
+              197.3671000014292,
+              202.97669999854406
+            ],
+            "captured_graph_shapes": null,
+            "repeat_output_token_match": true,
+            "prompt_token_digest": "d86317ff9cdc52f6301f9c17f379e490f74b7d4ebfed687fb17d2265710b7765"
+          },
+          {
+            "file": "build/inferrsi/20261028-235235-341438/runs/20261028T155236Z-f0b4bfc345/candidate/trial-003/result.json",
+            "sha256": "095cf56273e13dc25e67d482286a9eba050887194d48a575cf14d3ccf7d69d80",
+            "median_total_ms": 199.98299999861047,
+            "median_tokens_per_second": 960.0816069432605,
+            "inner_samples_total_ms": [
+              199.98299999861047,
+              195.25070000236155,
+              202.70239999808837,
+              203.64819999667816,
+              196.89310000103433
+            ],
+            "captured_graph_shapes": null,
+            "repeat_output_token_match": true,
+            "prompt_token_digest": "d86317ff9cdc52f6301f9c17f379e490f74b7d4ebfed687fb17d2265710b7765"
+          }
+        ]
+      },
+      "environment": {
+        "gpu": "NVIDIA GeForce RTX 5080",
+        "pytorch": "2.9.1+cu128",
+        "cuda_runtime": "12.8",
+        "dtype": "bf16",
+        "backends": {
+          "prefill": "cuda",
+          "decode": "cuda",
+          "elementwise": "cuda",
+          "data": "cuda",
+          "linear": "cuda"
+        },
+        "projection_fusion": true
+      },
+      "extension_sha256": "6d26f537f49f5691646024ed9a14104284f718dc2634827bf2a42c28a5b19939",
+      "engine_source_tree_sha256": "50cba17a586c433776d6d39b7651921459cfc0ca920f22ab5baab06384a281c8"
+    },
+    {
+      "experiment": "graph_bucket",
+      "hypothesis": "An exact batch=3 decode Graph avoids one padded compute row.",
+      "plan": "build/inferrsi/20261028-235549-110627/plan.json",
+      "plan_sha256": "0d584e8b274338a11d28993ca454061810bafabd38487a0ce61b7cc6570f2e1e",
+      "receipt_sha256": "2360cdf8d993046e521dacfdc0ce32879722b13861b0c7714315b96e9d31bc32",
+      "run_dir": "build/inferrsi/20261028-235549-110627/runs/20261028T155550Z-5040ae8829",
+      "evaluation": {
+        "verdict": "FAIL",
+        "reasons": [
+          "measured gain 0.16823% must be positive and meet 5% threshold"
+        ],
+        "metric_key": "metrics.latency_ms",
+        "metric_unit": "ms",
+        "comparison_scope": "warmed_batch_generation",
+        "direction": "minimize",
+        "min_improvement_pct": 5.0,
+        "baseline": {
+          "values": [
+            206.32899999327492,
+            195.06339999497868,
+            195.20840000041062,
+            195.31199999619275,
+            194.89659999817377
+          ],
+          "median": 195.20840000041062,
+          "min": 194.89659999817377,
+          "max": 206.32899999327492,
+          "range_pct_of_median": 5.856510270601625,
+          "excluded_trials": 0
+        },
+        "candidate": {
+          "values": [
+            194.87999999546446,
+            194.85569999960717,
+            194.8820000034175,
+            195.19320000108564,
+            194.83079999918118
+          ],
+          "median": 194.87999999546446,
+          "min": 194.83079999918118,
+          "max": 195.19320000108564,
+          "range_pct_of_median": 0.1859605921145812,
+          "excluded_trials": 0
+        },
+        "improvement_pct": 0.16823046802569472,
+        "measurement_method": "Alternating AB/BA sequential trials; median and range are descriptive only.",
+        "quality_contract": "Exit zero covers only the supplied validation command; inspect its logs and coverage.",
+        "source_integrity": {
+          "verified": true,
+          "reason": "Git source snapshots unchanged",
+          "command_checks": 11
+        },
+        "statistical_significance": "not established"
+      },
+      "model_files_unchanged": true,
+      "model_files_sha256": {
+        "config.json": "660db3b73d788119c04535e48cf9be5f55bc3100841a718637ae695b442f27dd",
+        "generation_config.json": "2325da0f15bb848e018c5ae071b7943332e9f871d6b60e2ed22ca97d4cb993d2",
+        "merges.txt": "8831e4f1a044471340f7c0a83d7bd71306a5b867e95fd870f74d0c5308a904d5",
+        "model.safetensors": "f47f71177f32bcd101b7573ec9171e6a57f4f4d31148d38e382306f42996874b",
+        "tokenizer.json": "aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4",
+        "tokenizer_config.json": "d5d09f07b48c3086c508b30d1c9114bd1189145b74e982a265350c923acd8101",
+        "vocab.json": "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910"
+      },
+      "sides": {
+        "baseline": {
+          "block_size": 16,
+          "num_blocks": 512,
+          "graph_batch_sizes": [
+            1,
+            2,
+            4,
+            8,
+            16
+          ]
+        },
+        "candidate": {
+          "block_size": 16,
+          "num_blocks": 512,
+          "graph_batch_sizes": [
+            1,
+            2,
+            3,
+            4,
+            8,
+            16
+          ]
+        }
+      },
+      "outer_repetitions": 5,
+      "warmup_per_process": 2,
+      "inner_repetitions": 7,
+      "fixed_workload": {
+        "prompts": [
+          "Explain KV Cache in one sentence.",
+          "Explain continuous batching in one sentence.",
+          "Explain CUDA Graph in one sentence."
+        ],
+        "max_new_tokens": 64,
+        "ignore_eos": true,
+        "prefix_cache": "disabled",
+        "seed": 28
+      },
+      "quality": {
+        "passed": true,
+        "cross_trial_output_match": true,
+        "fixed_output_tokens_per_request": [
+          64,
+          64,
+          64
+        ],
+        "output_digest": "3466dcf56749c1c16bbe22a4c74cedaca4b861564922a4a670949ab2ef0044df",
+        "system_checks": {
+          "baseline": {
+            "chunked_prefill": true,
+            "prefix_cache": true,
+            "graphs": true
+          },
+          "candidate": {
+            "chunked_prefill": true,
+            "prefix_cache": true,
+            "graphs": true
+          }
+        }
+      },
+      "trials": {
+        "baseline": [
+          {
+            "file": "build/inferrsi/20261028-235549-110627/runs/20261028T155550Z-5040ae8829/baseline/trial-001/result.json",
+            "sha256": "c68b3d666ab29ab862dc5be7593271bbf0c06d32e6d34d616b424e188dfa5f37",
+            "median_total_ms": 206.32899999327492,
+            "median_tokens_per_second": 930.552661071677,
+            "inner_samples_total_ms": [
+              203.24799999798415,
+              207.01890000054846,
+              205.85070000379346,
+              206.58630000252742,
+              206.32899999327492,
+              206.58270000421908,
+              205.80139999947278
+            ],
+            "captured_graph_shapes": [
+              {
+                "batch_size": 4,
+                "max_blocks": 8,
+                "captured": true
+              }
+            ],
+            "repeat_output_token_match": true,
+            "prompt_token_digest": "d86317ff9cdc52f6301f9c17f379e490f74b7d4ebfed687fb17d2265710b7765"
+          },
+          {
+            "file": "build/inferrsi/20261028-235549-110627/runs/20261028T155550Z-5040ae8829/baseline/trial-002/result.json",
+            "sha256": "97f91e1771a736f6c3d19d054b27c32cabef2ef6f2d68dc6de1b3b05299e95fb",
+            "median_total_ms": 195.06339999497868,
+            "median_tokens_per_second": 984.2953624562192,
+            "inner_samples_total_ms": [
+              195.01840000157245,
+              196.32450000062818,
+              194.93689999944763,
+              194.53750000684522,
+              195.9467000051518,
+              195.06339999497868,
+              195.4388000012841
+            ],
+            "captured_graph_shapes": [
+              {
+                "batch_size": 4,
+                "max_blocks": 8,
+                "captured": true
+              }
+            ],
+            "repeat_output_token_match": true,
+            "prompt_token_digest": "d86317ff9cdc52f6301f9c17f379e490f74b7d4ebfed687fb17d2265710b7765"
+          },
+          {
+            "file": "build/inferrsi/20261028-235549-110627/runs/20261028T155550Z-5040ae8829/baseline/trial-003/result.json",
+            "sha256": "83a55f2f699e188aa336d16cd1b45541109a89821a46eae5652be486e3f2a14f",
+            "median_total_ms": 195.20840000041062,
+            "median_tokens_per_second": 983.5642318650024,
+            "inner_samples_total_ms": [
+              194.95699999970384,
+              195.54780000180472,
+              194.16030000138562,
+              195.53360000281828,
+              195.07009999506408,
+              195.46120000450173,
+              195.20840000041062
+            ],
+            "captured_graph_shapes": [
+              {
+                "batch_size": 4,
+                "max_blocks": 8,
+                "captured": true
+              }
+            ],
+            "repeat_output_token_match": true,
+            "prompt_token_digest": "d86317ff9cdc52f6301f9c17f379e490f74b7d4ebfed687fb17d2265710b7765"
+          },
+          {
+            "file": "build/inferrsi/20261028-235549-110627/runs/20261028T155550Z-5040ae8829/baseline/trial-004/result.json",
+            "sha256": "0ac31f5b9a8dc3bb27326e201191634bb0e01216a2dcfdc932c947cb756e9865",
+            "median_total_ms": 195.31199999619275,
+            "median_tokens_per_second": 983.042516608005,
+            "inner_samples_total_ms": [
+              195.6718000001274,
+              195.13139999617124,
+              196.11779999831924,
+              195.9396000020206,
+              194.66149999789195,
+              194.90330000553513,
+              195.31199999619275
+            ],
+            "captured_graph_shapes": [
+              {
+                "batch_size": 4,
+                "max_blocks": 8,
+                "captured": true
+              }
+            ],
+            "repeat_output_token_match": true,
+            "prompt_token_digest": "d86317ff9cdc52f6301f9c17f379e490f74b7d4ebfed687fb17d2265710b7765"
+          },
+          {
+            "file": "build/inferrsi/20261028-235549-110627/runs/20261028T155550Z-5040ae8829/baseline/trial-005/result.json",
+            "sha256": "a46a3d6d9a0cd8b1ffef054f63509b32f06b24a0a6830728dc08815f1017d4c9",
+            "median_total_ms": 194.89659999817377,
+            "median_tokens_per_second": 985.137760236962,
+            "inner_samples_total_ms": [
+              194.89659999817377,
+              194.2581999974209,
+              195.73599999421276,
+              194.74869999976363,
+              193.8153000010061,
+              196.16680000035558,
+              196.85029999527615
+            ],
+            "captured_graph_shapes": [
+              {
+                "batch_size": 4,
+                "max_blocks": 8,
+                "captured": true
+              }
+            ],
+            "repeat_output_token_match": true,
+            "prompt_token_digest": "d86317ff9cdc52f6301f9c17f379e490f74b7d4ebfed687fb17d2265710b7765"
+          }
+        ],
+        "candidate": [
+          {
+            "file": "build/inferrsi/20261028-235549-110627/runs/20261028T155550Z-5040ae8829/candidate/trial-001/result.json",
+            "sha256": "cd38fed1b1f07502af668d387eac94cad2afff1e8f8d8b5baedbc01087ae2342",
+            "median_total_ms": 194.87999999546446,
+            "median_tokens_per_second": 985.2216748997769,
+            "inner_samples_total_ms": [
+              194.68469999992521,
+              195.10569999692962,
+              194.87999999546446,
+              195.55659999605268,
+              194.6830000015325,
+              195.93750000058208,
+              194.60500000423053
+            ],
+            "captured_graph_shapes": [
+              {
+                "batch_size": 3,
+                "max_blocks": 8,
+                "captured": true
+              }
+            ],
+            "repeat_output_token_match": true,
+            "prompt_token_digest": "d86317ff9cdc52f6301f9c17f379e490f74b7d4ebfed687fb17d2265710b7765"
+          },
+          {
+            "file": "build/inferrsi/20261028-235549-110627/runs/20261028T155550Z-5040ae8829/candidate/trial-002/result.json",
+            "sha256": "1eb45642783a3607e130ffabb6f09479d79adcebeb54a77a7cf6572ce6aa6f77",
+            "median_total_ms": 194.85569999960717,
+            "median_tokens_per_second": 985.3445395766563,
+            "inner_samples_total_ms": [
+              194.04909999866504,
+              195.72039999911794,
+              194.66839999950025,
+              193.88199999957578,
+              194.85569999960717,
+              195.04320000123698,
+              196.06080000085058
+            ],
+            "captured_graph_shapes": [
+              {
+                "batch_size": 3,
+                "max_blocks": 8,
+                "captured": true
+              }
+            ],
+            "repeat_output_token_match": true,
+            "prompt_token_digest": "d86317ff9cdc52f6301f9c17f379e490f74b7d4ebfed687fb17d2265710b7765"
+          },
+          {
+            "file": "build/inferrsi/20261028-235549-110627/runs/20261028T155550Z-5040ae8829/candidate/trial-003/result.json",
+            "sha256": "5b5716637c79baca89b0ecad1023c4cca982287d2dda38e330675c22e84dbfc1",
+            "median_total_ms": 194.8820000034175,
+            "median_tokens_per_second": 985.2115639034547,
+            "inner_samples_total_ms": [
+              195.44769999629352,
+              194.8820000034175,
+              194.31140000233427,
+              195.43200000043726,
+              194.25609999598237,
+              194.90650000079768,
+              194.26170000224374
+            ],
+            "captured_graph_shapes": [
+              {
+                "batch_size": 3,
+                "max_blocks": 8,
+                "captured": true
+              }
+            ],
+            "repeat_output_token_match": true,
+            "prompt_token_digest": "d86317ff9cdc52f6301f9c17f379e490f74b7d4ebfed687fb17d2265710b7765"
+          },
+          {
+            "file": "build/inferrsi/20261028-235549-110627/runs/20261028T155550Z-5040ae8829/candidate/trial-004/result.json",
+            "sha256": "68a1f022a03b825a4afc2a292cedccb9bd2968be41f1ff38b10b27fd4022795a",
+            "median_total_ms": 195.19320000108564,
+            "median_tokens_per_second": 983.6408235478086,
+            "inner_samples_total_ms": [
+              195.98770000447985,
+              195.76909999886993,
+              195.1416000010795,
+              195.54410000273492,
+              194.98079999902984,
+              195.19320000108564,
+              195.06359999650158
+            ],
+            "captured_graph_shapes": [
+              {
+                "batch_size": 3,
+                "max_blocks": 8,
+                "captured": true
+              }
+            ],
+            "repeat_output_token_match": true,
+            "prompt_token_digest": "d86317ff9cdc52f6301f9c17f379e490f74b7d4ebfed687fb17d2265710b7765"
+          },
+          {
+            "file": "build/inferrsi/20261028-235549-110627/runs/20261028T155550Z-5040ae8829/candidate/trial-005/result.json",
+            "sha256": "319cae8f97d9d795cb8185ab7a5ab05838b66809e208d3b6ab9c2703b5ca6192",
+            "median_total_ms": 194.83079999918118,
+            "median_tokens_per_second": 985.4704697655962,
+            "inner_samples_total_ms": [
+              194.83079999918118,
+              194.29840000520926,
+              194.747900000948,
+              194.84730000112904,
+              193.9912000016193,
+              195.3780999974697,
+              194.92059999902267
+            ],
+            "captured_graph_shapes": [
+              {
+                "batch_size": 3,
+                "max_blocks": 8,
+                "captured": true
+              }
+            ],
+            "repeat_output_token_match": true,
+            "prompt_token_digest": "d86317ff9cdc52f6301f9c17f379e490f74b7d4ebfed687fb17d2265710b7765"
+          }
+        ]
+      },
+      "environment": {
+        "gpu": "NVIDIA GeForce RTX 5080",
+        "pytorch": "2.9.1+cu128",
+        "cuda_runtime": "12.8",
+        "dtype": "bf16",
+        "backends": {
+          "prefill": "cuda",
+          "decode": "cuda",
+          "elementwise": "cuda",
+          "data": "cuda",
+          "linear": "cuda"
+        },
+        "projection_fusion": true
+      },
+      "extension_sha256": "6d26f537f49f5691646024ed9a14104284f718dc2634827bf2a42c28a5b19939",
+      "engine_source_tree_sha256": "37b367d27cd0c13489bee06618ecaa3fc94a4c3007abff9b42087bebfa37b4d2"
+    }
+  ],
+  "claims": {
+    "inference_speedup_accepted": false,
+    "http_performance_measured": false,
+    "statistical_significance": "not established",
+    "gpu_clocks_locked": false,
+    "gpu_exclusive_ownership_verified": false
+  },
+  "inferrsi_source_commit": "f054de30f881e9d523667820997e5fb33fd7b161",
+  "measurement_scope": "Warmed scheduler-driven batch generation, prefill through completion, actual output tokens; excludes model load, tokenization, graph capture, source/device probes and cleanup. All GPU experiments were sequential.",
+  "software_qualification": "Existing engine extension uses CUDA Toolkit 13.3 with PyTorch CUDA runtime 12.8; mismatch warnings retained in raw stderr. Correctness evidence applies only to this tested machine/configuration.",
+  "regression": {
+    "date": "2026-10-29",
+    "cuda_tests_enabled": true,
+    "passed": 485,
+    "warnings": 2,
+    "duration_seconds": 35.25,
+    "junit": "build/validation/inferrsi_pilot_final_pytest.xml",
+    "junit_sha256": "365b85f8b3a2f49cfe4edd0e9da83ac20440d90fbe33990f1c00338e72338767",
+    "initial_run": {
+      "passed": 484,
+      "failed": 1,
+      "reason": "Pre-existing optional-backend negative test expected D64 rejection; installed dandan_ops now supports D64. Changed unsupported-dimension input to D80 and reran the full suite."
+    }
+  }
+}

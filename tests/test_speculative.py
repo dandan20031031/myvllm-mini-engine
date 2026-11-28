@@ -222,7 +222,7 @@ def test_adaptive_budget_uses_recent_acceptance_rate():
 def test_tiny_native_model_matches_one_token_greedy():
     torch.manual_seed(41)
     cfg = Qwen3Config(17, 16, 32, 1, 2, 1, 8, max_position_embeddings=64)
-    runner = NativeQwen3Runner(NativeQwen3(cfg, "math"), Tokenizer([1, 3, 1, 3]), num_blocks=8, block_size=4)
+    runner = NativeQwen3Runner(NativeQwen3(cfg), Tokenizer([1, 3, 1, 3]), num_blocks=8, block_size=4)
     expected = runner.generate_incremental("tiny", 8)
     actual = generate_speculative(runner, "tiny", 8, min_ngram_size=1, adaptive_draft=True)
     assert actual.token_ids == expected.token_ids

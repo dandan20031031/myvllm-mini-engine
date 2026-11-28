@@ -1,7 +1,9 @@
-"""Dense Qwen3 with packed prefill and project-owned paged KV attention.
+"""Dense Qwen3 with packed prefill, paged KV and a single operator boundary.
 
 HuggingFace is used only for loading configuration, weights and tokenizer.
-No Transformers model forward or past_key_values is used here.
+No Transformers model forward or past_key_values is used here.  Every numeric
+layer operation is delegated to :mod:`mini_engine.ops`; this file contains the
+model graph, shapes and validation only.
 """
 
 from dataclasses import dataclass
@@ -10,12 +12,7 @@ import torch
 from torch import nn
 
 from ..cache import KVCachePool
-from ..kernels.data import apply_rope as apply_rope_backend, embedding_lookup, write_kv_cache_batch, write_kv_cache_slots
-from ..kernels.elementwise import residual_add, residual_rms_norm, rms_norm, silu_and_mul
-from ..kernels.linear import FusedLinear, make_linear
-from ..kernels.dandan_backend import DANDAN_LINEAR_BACKENDS, LINEAR_BACKENDS
-from ..kernels.paged import paged_attention
-from ..kernels.prefill import paged_prefill_attention, prefill_attention
+from ..ops import resolve_ops
 
 
 @dataclass(frozen=True)
@@ -47,38 +44,43 @@ class Qwen3Config:
             raise ValueError("only dense Qwen3 is currently supported")
         if config.hidden_act != "silu":
             raise ValueError("only SiLU MLP is currently supported")
-        if getattr(config, "rope_scaling", None):
+        rope = getattr(config, "rope_parameters", None) or getattr(config, "rope_scaling", None) or {}
+        if rope.get("rope_type", rope.get("type", "default")) != "default":
             raise ValueError("scaled RoPE is not implemented")
         if getattr(config, "use_sliding_window", False) or "sliding_attention" in getattr(config, "layer_types", []):
             raise ValueError("sliding-window attention is not implemented")
         values = {name: getattr(config, name) for name in cls.__dataclass_fields__ if hasattr(config, name)}
+        values["rope_theta"] = rope.get("rope_theta", getattr(config, "rope_theta", cls.rope_theta))
         values["head_dim"] = getattr(config, "head_dim", None) or config.hidden_size // config.num_attention_heads
         return cls(**values)
 
 
 class RMSNorm(nn.Module):
-    def __init__(self, size, eps, backend="torch"):
+    def __init__(self, size, eps, ops):
         super().__init__()
         self.weight = nn.Parameter(torch.ones(size))
         self.eps = eps
-        self.backend = backend
+        self.ops = ops
 
     def forward(self, x):
-        return rms_norm(x, self.weight, self.eps, backend=self.backend)
+        return self.ops.rms_norm(x, self.weight, self.eps)
 
 
 class Attention(nn.Module):
-    def __init__(self, config, elementwise_backend="torch", data_backend="torch", linear_backend="torch"):
+    def __init__(self, config, ops):
         super().__init__()
         self.config = config
-        self.data_backend = data_backend
-        self.linear_backend = linear_backend
-        self.q_proj = make_linear(config.hidden_size, config.num_attention_heads * config.head_dim, bias=config.attention_bias, backend=linear_backend)
-        self.k_proj = make_linear(config.hidden_size, config.num_key_value_heads * config.head_dim, bias=config.attention_bias, backend=linear_backend)
-        self.v_proj = make_linear(config.hidden_size, config.num_key_value_heads * config.head_dim, bias=config.attention_bias, backend=linear_backend)
-        self.o_proj = make_linear(config.num_attention_heads * config.head_dim, config.hidden_size, bias=config.attention_bias, backend=linear_backend)
-        self.q_norm = RMSNorm(config.head_dim, config.rms_norm_eps, elementwise_backend)
-        self.k_norm = RMSNorm(config.head_dim, config.rms_norm_eps, elementwise_backend)
+        self.ops = ops
+        self.q_proj = ops.make_linear(config.hidden_size, config.num_attention_heads * config.head_dim,
+                                      bias=config.attention_bias)
+        self.k_proj = ops.make_linear(config.hidden_size, config.num_key_value_heads * config.head_dim,
+                                      bias=config.attention_bias)
+        self.v_proj = ops.make_linear(config.hidden_size, config.num_key_value_heads * config.head_dim,
+                                      bias=config.attention_bias)
+        self.o_proj = ops.make_linear(config.num_attention_heads * config.head_dim, config.hidden_size,
+                                      bias=config.attention_bias)
+        self.q_norm = RMSNorm(config.head_dim, config.rms_norm_eps, ops)
+        self.k_norm = RMSNorm(config.head_dim, config.rms_norm_eps, ops)
         self.qkv_proj = None
 
     @property
@@ -89,9 +91,7 @@ class Attention(nn.Module):
         """Replace Q/K/V projections with one concatenated matmul."""
         if self.qkv_proj is not None:
             return False
-        self.qkv_proj = FusedLinear.from_linears(
-            (self.q_proj, self.k_proj, self.v_proj), backend=self.linear_backend
-        )
+        self.qkv_proj = self.ops.make_fused((self.q_proj, self.k_proj, self.v_proj))
         del self.q_proj
         del self.k_proj
         del self.v_proj
@@ -114,97 +114,57 @@ class Attention(nn.Module):
             v_raw.contiguous().view(x.shape[0], cfg.num_key_value_heads, cfg.head_dim),
         )
 
-    def forward(self, x, cos, sin, cache, block_ids, position, layer, backend, decode_backend, *, prefill_batch=None):
+    def forward(self, x, cos, sin, cache, block_ids, position, layer, *, prefill_batch=None):
         if prefill_batch is not None:
-            return self._forward_prefill_batch(x, cos, sin, cache, prefill_batch, layer, backend)
-        cfg = self.config
+            return self._forward_prefill_batch(x, cos, sin, cache, prefill_batch, layer)
         length = x.shape[0]
         q, k, v = self._project_qkv(x)
         q = self.q_norm(q)
         k = self.k_norm(k)
-        rope_cos = cos.squeeze(1) if self.data_backend == "cuda" else cos
-        rope_sin = sin.squeeze(1) if self.data_backend == "cuda" else sin
-        q, k = apply_rope_backend(q, k, rope_cos, rope_sin, backend=self.data_backend, validate=False)
-        if self.data_backend == "cuda":
-            cache.write_cuda(layer, block_ids, position, k, v, validate=False)
-        else:
-            cache.write(layer, block_ids, position, k, v)
+        q, k = self.ops.rope(q, k, cos, sin, layout="single")
+        self.ops.kv_write(cache, layer, block_ids, position, k, v)
         if position == 0 or length > 1:
             if position > 0:
                 # Only multi-token suffix prefill/verification gathers KV.
                 # One-token decode continues to read physical pages directly.
                 k, v = cache.gather(layer, block_ids, position + length)
-            output = prefill_attention(
+            output = self.ops.attention_prefill_dense(
                 q.transpose(0, 1).unsqueeze(0), k.transpose(0, 1).unsqueeze(0),
-                v.transpose(0, 1).unsqueeze(0), backend, query_start=position,
+                v.transpose(0, 1).unsqueeze(0), query_start=position,
             ).squeeze(0).transpose(0, 1)
         else:
             table = torch.as_tensor([block_ids], device=x.device, dtype=torch.long)
             lengths = torch.tensor([position + 1], device=x.device, dtype=torch.long)
-            # Cache.write already validates all physical block ids; position
-            # and logical capacity were checked before accessing the cache.
-            output = paged_attention(q, cache.key[layer], cache.value[layer], table, lengths,
-                                     cache.shape.block_size, backend=decode_backend, validate=False)
+            output = self.ops.attention_decode(q, cache, layer, table, lengths)
         return self.o_proj(output.reshape(length, -1))
 
-    def _forward_prefill_batch(self, x, cos, sin, cache, batch, layer, backend):
+    def _forward_prefill_batch(self, x, cos, sin, cache, batch, layer):
         q, k, v = self._project_qkv(x)
-        q, k = self.q_norm(q), self.k_norm(k)
-        rope_cos = cos if self.data_backend == "cuda" else cos.unsqueeze(1)
-        rope_sin = sin if self.data_backend == "cuda" else sin.unsqueeze(1)
-        q, k = apply_rope_backend(q, k, rope_cos, rope_sin, backend=self.data_backend, validate=False)
-        write_kv_cache_slots(cache.key[layer], cache.value[layer], batch.slot_mapping, k, v,
-                             backend=self.data_backend, validate=False)
-        if backend == "cuda":
-            output = paged_prefill_attention(q, cache.key[layer], cache.value[layer],
-                batch.cu_seqlens_q, batch.query_starts, batch.block_tables, batch.context_lens,
-                cache.shape.block_size, backend="cuda", validate=False)
-        else:
-            # Preserve strict flash/dandan selection. Their current interfaces
-            # are dense, so only projection/normalization/MLP are packed here.
-            chunks = []
-            for request, (start, length) in enumerate(zip(batch.starts, batch.query_lengths)):
-                left, right = batch.query_offsets[request:request + 2]
-                if start:
-                    keys, values = cache.gather(layer, batch.block_ids[request], start + length)
-                else:
-                    keys, values = k[left:right], v[left:right]
-                attention = prefill_attention(q[left:right].transpose(0, 1).unsqueeze(0),
-                    keys.transpose(0, 1).unsqueeze(0), values.transpose(0, 1).unsqueeze(0),
-                    backend, query_start=start)
-                chunks.append(attention.squeeze(0).transpose(0, 1))
-            output = torch.cat(chunks, dim=0)
+        q = self.q_norm(q)
+        k = self.k_norm(k)
+        q, k = self.ops.rope(q, k, cos, sin, layout="batch")
+        self.ops.kv_write_slots(cache, layer, batch.slot_mapping, k, v)
+        output = self.ops.attention_prefill_batch(q, k, v, cache, layer, batch)
         return self.o_proj(output.reshape(x.shape[0], -1))
 
-    def forward_decode_batch(self, x, cos, sin, cache, block_tables, positions, layer, decode_backend):
-        cfg = self.config
+    def forward_decode_batch(self, x, cos, sin, cache, block_tables, positions, layer):
         batch = x.shape[0]
         q, k, v = self._project_qkv(x)
         q = self.q_norm(q)
         k = self.k_norm(k)
-        rope_cos = cos if self.data_backend == "cuda" else cos.unsqueeze(1)
-        rope_sin = sin if self.data_backend == "cuda" else sin.unsqueeze(1)
-        q, k = apply_rope_backend(q, k, rope_cos, rope_sin, backend=self.data_backend, validate=False)
-        write_kv_cache_batch(
-            cache.key[layer], cache.value[layer], block_tables, positions,
-            k, v, cache.shape.block_size, backend=self.data_backend, validate=False,
-        )
-        lengths = positions + 1
-        output = paged_attention(
-            q, cache.key[layer], cache.value[layer], block_tables, lengths,
-            cache.shape.block_size, backend=decode_backend, validate=False,
-        )
+        q, k = self.ops.rope(q, k, cos, sin, layout="batch")
+        self.ops.kv_write_batch(cache, layer, block_tables, positions, k, v)
+        output = self.ops.attention_decode(q, cache, layer, block_tables, positions + 1)
         return self.o_proj(output.reshape(batch, -1))
 
 
 class MLP(nn.Module):
-    def __init__(self, config, elementwise_backend="torch", linear_backend="torch"):
+    def __init__(self, config, ops):
         super().__init__()
-        self.gate_proj = make_linear(config.hidden_size, config.intermediate_size, bias=False, backend=linear_backend)
-        self.up_proj = make_linear(config.hidden_size, config.intermediate_size, bias=False, backend=linear_backend)
-        self.down_proj = make_linear(config.intermediate_size, config.hidden_size, bias=False, backend=linear_backend)
-        self.elementwise_backend = elementwise_backend
-        self.linear_backend = linear_backend
+        self.ops = ops
+        self.gate_proj = ops.make_linear(config.hidden_size, config.intermediate_size, bias=False)
+        self.up_proj = ops.make_linear(config.hidden_size, config.intermediate_size, bias=False)
+        self.down_proj = ops.make_linear(config.intermediate_size, config.hidden_size, bias=False)
         self.gate_up_proj = None
 
     @property
@@ -215,9 +175,7 @@ class MLP(nn.Module):
         """Replace Gate and Up projections with one concatenated matmul."""
         if self.gate_up_proj is not None:
             return False
-        self.gate_up_proj = FusedLinear.from_linears(
-            (self.gate_proj, self.up_proj), backend=self.linear_backend
-        )
+        self.gate_up_proj = self.ops.make_fused((self.gate_proj, self.up_proj))
         del self.gate_proj
         del self.up_proj
         return True
@@ -227,102 +185,78 @@ class MLP(nn.Module):
             gate, up = self.gate_proj(x), self.up_proj(x)
         else:
             fused = self.gate_up_proj(x)
-            # The two halves of a chunk are strided views. The custom CUDA
-            # SiLU*Up kernel intentionally requires contiguous inputs.
+            # The two halves of a chunk are strided views; SiluAndMul wants
+            # contiguous inputs.
             gate, up = (part.contiguous() for part in fused.chunk(2, dim=-1))
-        return self.down_proj(silu_and_mul(gate, up, backend=self.elementwise_backend))
+        return self.down_proj(self.ops.silu_and_mul(gate, up))
 
 
 class DecoderLayer(nn.Module):
-    def __init__(self, config, elementwise_backend="torch", data_backend="torch", linear_backend="torch"):
+    def __init__(self, config, ops):
         super().__init__()
-        self.elementwise_backend = elementwise_backend
-        self.self_attn = Attention(config, elementwise_backend, data_backend, linear_backend)
-        self.mlp = MLP(config, elementwise_backend, linear_backend)
-        self.input_layernorm = RMSNorm(config.hidden_size, config.rms_norm_eps, elementwise_backend)
-        self.post_attention_layernorm = RMSNorm(config.hidden_size, config.rms_norm_eps, elementwise_backend)
+        self.ops = ops
+        self.self_attn = Attention(config, ops)
+        self.mlp = MLP(config, ops)
+        self.input_layernorm = RMSNorm(config.hidden_size, config.rms_norm_eps, ops)
+        self.post_attention_layernorm = RMSNorm(config.hidden_size, config.rms_norm_eps, ops)
 
     def forward(self, x, *args, prefill_batch=None):
         attention = self.self_attn(self.input_layernorm(x), *args, prefill_batch=prefill_batch)
-        normalized, summed = residual_rms_norm(
+        normalized, summed = self.ops.residual_rms_norm(
             attention, x, self.post_attention_layernorm.weight,
-            self.post_attention_layernorm.eps, backend=self.elementwise_backend,
+            self.post_attention_layernorm.eps,
         )
-        return residual_add(summed, self.mlp(normalized), backend=self.elementwise_backend)
+        return self.ops.residual_add(summed, self.mlp(normalized))
 
-    def forward_decode_batch(self, x, cos, sin, cache, block_tables, positions, layer, decode_backend):
+    def forward_decode_batch(self, x, cos, sin, cache, block_tables, positions, layer):
         attention = self.self_attn.forward_decode_batch(
-            self.input_layernorm(x), cos, sin, cache, block_tables, positions, layer, decode_backend
+            self.input_layernorm(x), cos, sin, cache, block_tables, positions, layer
         )
-        normalized, summed = residual_rms_norm(
+        normalized, summed = self.ops.residual_rms_norm(
             attention, x, self.post_attention_layernorm.weight,
-            self.post_attention_layernorm.eps, backend=self.elementwise_backend,
+            self.post_attention_layernorm.eps,
         )
-        return residual_add(summed, self.mlp(normalized), backend=self.elementwise_backend)
+        return self.ops.residual_add(summed, self.mlp(normalized))
 
 
 class Qwen3Backbone(nn.Module):
-    def __init__(self, config, elementwise_backend="torch", data_backend="torch", linear_backend="torch"):
+    def __init__(self, config, ops):
         super().__init__()
         self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size)
-        self.layers = nn.ModuleList([DecoderLayer(config, elementwise_backend, data_backend, linear_backend) for _ in range(config.num_hidden_layers)])
-        self.norm = RMSNorm(config.hidden_size, config.rms_norm_eps, elementwise_backend)
+        self.layers = nn.ModuleList([DecoderLayer(config, ops) for _ in range(config.num_hidden_layers)])
+        self.norm = RMSNorm(config.hidden_size, config.rms_norm_eps, ops)
 
 
 class NativeQwen3(nn.Module):
-    def __init__(self, config: Qwen3Config, prefill_backend="auto", decode_backend="torch", elementwise_backend="torch", data_backend="torch", linear_backend="torch"):
+    def __init__(self, config: Qwen3Config, *, ops_backend=None, sampling_backend="torch"):
         super().__init__()
         self.config = config
-        if prefill_backend not in {"auto", "flash", "math", "cuda", "dandan"}:
-            raise ValueError("unknown prefill backend")
-        self.prefill_backend = prefill_backend
-        if decode_backend not in {"torch", "cuda"}:
-            raise ValueError("decode backend must be torch or cuda")
-        self.decode_backend = decode_backend
-        if elementwise_backend not in {"torch", "cuda"}:
-            raise ValueError("elementwise backend must be torch or cuda")
-        self.elementwise_backend = elementwise_backend
-        if data_backend not in {"torch", "cuda"}:
-            raise ValueError("data backend must be torch or cuda")
-        self.data_backend = data_backend
-        if linear_backend not in LINEAR_BACKENDS:
-            raise ValueError("unknown linear backend")
-        self.linear_backend = linear_backend
+        if sampling_backend not in {"torch", "cuda"}:
+            raise ValueError("sampling backend must be torch or cuda")
+        self.sampling_backend = sampling_backend
+        self.ops = resolve_ops(ops_backend)
         self.quantization_report = None
         self.projection_fusion_enabled = False
-        self.model = Qwen3Backbone(config, elementwise_backend, data_backend, linear_backend)
-        self.lm_head = make_linear(config.hidden_size, config.vocab_size, bias=False, backend=linear_backend)
+        self.model = Qwen3Backbone(config, self.ops)
+        self.lm_head = self.ops.make_linear(config.hidden_size, config.vocab_size, bias=False)
         if config.tie_word_embeddings:
             self.lm_head.weight = self.model.embed_tokens.weight
 
     @classmethod
-    def from_hf_model(cls, reference, prefill_backend="auto", decode_backend="torch", elementwise_backend="torch", data_backend="torch", linear_backend="torch"):
+    def from_hf_model(cls, reference, *, ops_backend=None, sampling_backend="torch"):
         config = Qwen3Config.from_hf(reference.config)
-        # Reuse loaded storage instead of allocating a second 0.6B weight copy.
+        # Reuse loaded storage instead of allocating a second weight copy.
         with torch.device("meta"):
-            model = cls(config, prefill_backend, decode_backend, elementwise_backend, data_backend, linear_backend)
+            model = cls(config, ops_backend=ops_backend, sampling_backend=sampling_backend)
         model.load_state_dict(reference.state_dict(), strict=True, assign=True)
         return model.eval()
 
-    def quantize(self, config, *, backend="reference"):
-        if backend == "dandan":
-            from ..quantization.dandan import quantize_dandan_linears
-            return quantize_dandan_linears(self, config)
-        if backend != "reference":
-            raise ValueError("quant backend must be reference or dandan")
-        if self.projection_fusion_enabled:
-            raise ValueError("quantization and projection fusion cannot be combined yet")
-        from ..quantization.linear import quantize_model_linears
-        return quantize_model_linears(self, config)
-
     def backend_report(self):
-        report = {"linear_backend": self.linear_backend, "prefill_backend": self.prefill_backend,
-                  "decode_backend": self.decode_backend, "projection_fusion": self.projection_fusion_enabled,
+        report = {"ops_backend": self.ops.name,
+                  "projection_fusion": self.projection_fusion_enabled,
                   "quantization": self.quantization_report}
-        if (self.linear_backend in DANDAN_LINEAR_BACKENDS or self.prefill_backend == "dandan"
-                or (self.quantization_report or {}).get("accelerated_quant_gemm")):
-            from ..kernels.dandan_backend import dependency_report
-            report["dandan_ops"] = dependency_report()
+        report.update({key: value for key, value in self.ops.report().items()
+                       if key not in report})
         return report
 
     def enable_projection_fusion(self):
@@ -345,6 +279,12 @@ class NativeQwen3(nn.Module):
         cfg = self.config
         return KVCachePool(cfg.num_hidden_layers, num_blocks, block_size, cfg.num_key_value_heads,
                            cfg.head_dim, dtype=weight.dtype, device=weight.device)
+
+    def _rope_inputs(self, positions, device, dtype):
+        cfg = self.config
+        inv_freq = 1.0 / (cfg.rope_theta ** (torch.arange(0, cfg.head_dim, 2, device=device).float() / cfg.head_dim))
+        angles = positions[:, None] * inv_freq[None, :]
+        return angles.cos().to(dtype), angles.sin().to(dtype)
 
     @torch.inference_mode()
     def forward(self, input_ids, cache, block_ids=None, position=0, *, prefill_batch=None, logits_rows=None):
@@ -376,21 +316,23 @@ class NativeQwen3(nn.Module):
             elif not isinstance(prefill_batch, PrefillBatch) or input_ids is not prefill_batch.input_ids:
                 raise ValueError("packed forward requires its PrefillBatch input_ids")
             return self._forward_prefill_batch(prefill_batch, cache, logits_rows=logits_rows)
-        x = embedding_lookup(weight, input_ids.to(weight.device), backend=self.data_backend, validate=False)
-        inv_freq = 1.0 / (cfg.rope_theta ** (torch.arange(0, cfg.head_dim, 2, device=x.device).float() / cfg.head_dim))
+        x = self.ops.embedding(weight, input_ids.to(weight.device))
         positions = torch.arange(position, position + x.shape[0], device=x.device).float()
-        angles = positions[:, None] * inv_freq[None, :]
-        cos, sin = angles.cos().to(x.dtype).unsqueeze(1), angles.sin().to(x.dtype).unsqueeze(1)
+        cos, sin = self._rope_inputs(positions, x.device, x.dtype)
+        cos, sin = cos.unsqueeze(1), sin.unsqueeze(1)
+        if x.shape[0] == 1 and position > 0 and block_ids is not None:
+            # Single-token decode reads paged KV directly.
+            self.ops.prepare_decode(cache, [list(block_ids)], [position + 1])
         for index, layer in enumerate(self.model.layers):
-            x = layer(x, cos, sin, cache, block_ids, position, index, self.prefill_backend, self.decode_backend)
+            x = layer(x, cos, sin, cache, block_ids, position, index)
         return self.lm_head(self.model.norm(x))
 
     def forward_prefill_batch(self, batch, cache, *, logits_rows=None):
         """Run packed query chunks while preserving Module forward hooks.
 
-        CUDA prefill reads paged history directly. Dense flash/dandan and Torch
-        paths retain per-request attention with shared packed projections/MLP.
-        ``logits_rows`` selects packed query rows, preserving order/duplicates.
+        The operator implementation decides whether packed queries read paged
+        history directly (dandan) or fall back to per-request dense attention
+        (reference), while projections and MLP stay packed.
         """
         from ..engine.batch import PrefillBatch
 
@@ -410,13 +352,10 @@ class NativeQwen3(nn.Module):
             if any(row < 0 or row >= batch.num_tokens for row in row_values):
                 raise ValueError("logits_rows index is outside the packed query range")
             rows = torch.tensor(row_values, device=weight.device, dtype=torch.int64)
-        x = embedding_lookup(weight, batch.input_ids, backend=self.data_backend, validate=False)
-        inv_freq = 1.0 / (cfg.rope_theta ** (torch.arange(0, cfg.head_dim, 2, device=x.device).float() / cfg.head_dim))
-        angles = batch.positions.to(dtype=torch.float32)[:, None] * inv_freq[None, :]
-        cos, sin = angles.cos().to(x.dtype), angles.sin().to(x.dtype)
+        x = self.ops.embedding(weight, batch.input_ids)
+        cos, sin = self._rope_inputs(batch.positions.to(dtype=torch.float32), x.device, x.dtype)
         for index, layer in enumerate(self.model.layers):
-            x = layer(x, cos, sin, cache, None, 0, index, self.prefill_backend, self.decode_backend,
-                      prefill_batch=batch)
+            x = layer(x, cos, sin, cache, None, 0, index, prefill_batch=batch)
         if rows is not None:
             if rows.numel() == 0:
                 return weight.new_empty((0, cfg.vocab_size))
@@ -447,10 +386,12 @@ class NativeQwen3(nn.Module):
         weight = self.model.embed_tokens.weight
         if cache.device != weight.device or cache.dtype != weight.dtype:
             raise ValueError("cache must match model device and dtype")
-        x = embedding_lookup(weight, input_ids.to(weight.device), backend=self.data_backend, validate=False)
-        inv_freq = 1.0 / (cfg.rope_theta ** (torch.arange(0, cfg.head_dim, 2, device=x.device).float() / cfg.head_dim))
-        angles = positions.to(device=x.device, dtype=torch.float32)[:, None] * inv_freq[None, :]
-        cos, sin = angles.cos().to(x.dtype), angles.sin().to(x.dtype)
+        x = self.ops.embedding(weight, input_ids.to(weight.device))
+        if not capturing:
+            # Paged-decode plans take validated CPU metadata; during capture the
+            # graph bucket prepared a fixed plan outside the capture region.
+            self.ops.prepare_decode(cache, block_tables, positions + 1)
+        cos, sin = self._rope_inputs(positions.to(device=x.device, dtype=torch.float32), x.device, x.dtype)
         for index, layer in enumerate(self.model.layers):
-            x = layer.forward_decode_batch(x, cos, sin, cache, block_tables, positions, index, self.decode_backend)
+            x = layer.forward_decode_batch(x, cos, sin, cache, block_tables, positions, index)
         return self.lm_head(self.model.norm(x))

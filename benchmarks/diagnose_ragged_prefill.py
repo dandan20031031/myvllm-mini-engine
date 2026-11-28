@@ -224,7 +224,7 @@ def load_runner(args, fused):
 
 
 def fp32_oracle(source, args):
-    model = NativeQwen3(source.model.config, "math", "torch", "torch", "torch", "torch").to(
+    model = NativeQwen3(source.model.config).to(
         device=args.device, dtype=torch.float32)
     model.enable_projection_fusion()
     # copy_ converts the already-rounded low-precision weights to FP32; no

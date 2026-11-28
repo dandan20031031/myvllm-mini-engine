@@ -18,9 +18,19 @@ class GraphShape:
     max_blocks: int
 
 
+def _resolve_bucket_ops(model, ops, sampling_backend):
+    if ops is not None:
+        return ops
+    model_ops = getattr(model, "ops", None)
+    if model_ops is not None:
+        return model_ops
+    from ..ops import resolve_ops
+    return resolve_ops()
+
+
 class DecodeGraphBucket:
     def __init__(self, model, cache, batch_size: int, max_blocks: int, *, padding_block_ids=None,
-                 capture_sampling=False, sampling_backend="torch"):
+                 capture_sampling=False, sampling_backend="torch", ops=None):
         if batch_size <= 0 or max_blocks <= 0:
             raise ValueError("batch_size and max_blocks must be positive")
         if cache.device.type != "cuda":
@@ -29,6 +39,7 @@ class DecodeGraphBucket:
             raise ValueError("sampling backend must be torch or cuda")
         self.model = model
         self.cache = cache
+        self.ops = _resolve_bucket_ops(model, ops, sampling_backend)
         self.shape = GraphShape(batch_size, max_blocks)
         self.device = cache.device
         self.capture_sampling = bool(capture_sampling)
@@ -142,9 +153,7 @@ class DecodeGraphBucket:
 
     def _sample(self):
         if self.capture_sampling:
-            from ..sampling import sample_next_token
-            self.sampled_token_ids = sample_next_token(self.logits, temperature=0.0,
-                                                       backend=self.sampling_backend)
+            self.sampled_token_ids = self.ops.sample(self.logits, 0.0, 0, 1.0)
 
     def _stage_metadata(self, tokens, positions, block_tables):
         if self._metadata_h2d_pending:
@@ -193,6 +202,15 @@ class DecodeGraphBucket:
         self.positions[active_count:].zero_()
         self.block_tables[active_count:] = self.padding_block_tables[active_count:]
 
+    def _prepare_plan(self, rows, lengths):
+        cache_shape = getattr(self.cache, "shape", None)
+        if cache_shape is None:
+            return
+        width = self.shape.max_blocks
+        padded = [list(row)[:width] + [-1] * (width - len(row)) for row in rows]
+        self.ops.prepare_decode(self.cache, padded, lengths,
+                                max_context=width * cache_shape.block_size)
+
     @torch.inference_mode()
     def capture(self, *, warmup: int = 3) -> None:
         if self.graph is not None:
@@ -207,6 +225,8 @@ class DecodeGraphBucket:
         self.block_tables.copy_(self.padding_block_tables)
         self.input_ids.zero_()
         self.positions.zero_()
+        self._prepare_plan([[page] for page in self._padding_host_ids],
+                           [1] * self.shape.batch_size)
         for _ in range(warmup):
             self.logits = self.model.forward_decode_batch(
                 self.input_ids, self.cache, self.block_tables, self.positions
@@ -238,6 +258,10 @@ class DecodeGraphBucket:
         self.positions[:active_count].copy_(positions)
         self.block_tables[:active_count].copy_(block_tables)
         self._fill_padding(active_count)
+        rows = block_tables.tolist() + [[page] + [-1] * (self.shape.max_blocks - 1)
+                                        for page in self._padding_host_ids[active_count:]]
+        lengths = (positions + 1).tolist() + [1] * (self.shape.batch_size - active_count)
+        self._prepare_plan(rows, lengths)
         self.graph.replay()
         return self.logits[:active_count]
 
@@ -266,6 +290,8 @@ class DecodeGraphBucket:
             raise ValueError("metadata replay requires reserved padding_block_ids")
         stream = self._execution_stream()
         tables_changed = self._stage_metadata(tokens, positions, block_tables)
+        self._prepare_plan(self.host_block_tables.tolist(),
+                           (self.host_positions.to(torch.int64) + 1).tolist())
         self._token_metadata.copy_(self._host_token_metadata, non_blocking=True)
         if tables_changed:
             self.block_tables.copy_(self.host_block_tables, non_blocking=True)
@@ -279,13 +305,14 @@ class DecodeGraphManager:
     """Select the smallest captured bucket that can hold a decode batch."""
 
     def __init__(self, model, cache, *, batch_sizes=(1, 2, 4, 8, 16), block_buckets=(64, 128, 256, 512),
-                 capture_sampling=False, sampling_backend="torch"):
+                 capture_sampling=False, sampling_backend="torch", ops=None):
         self.model = model
         self.cache = cache
         if sampling_backend not in {"torch", "cuda"}:
             raise ValueError("sampling backend must be torch or cuda")
         self.capture_sampling = bool(capture_sampling)
         self.sampling_backend = sampling_backend
+        self.ops = _resolve_bucket_ops(model, ops, sampling_backend)
         self.batch_sizes = tuple(sorted(set(int(size) for size in batch_sizes if size > 0)))
         self.block_buckets = tuple(sorted(set(int(size) for size in block_buckets if size > 0)))
         if not self.batch_sizes or not self.block_buckets:
@@ -304,15 +331,18 @@ class DecodeGraphManager:
         key = shape
         bucket = self.buckets.get(key)
         if bucket is None:
-            bucket = DecodeGraphBucket(
-                self.model, self.cache, shape.batch_size, shape.max_blocks,
-                padding_block_ids=padding_block_ids,
-                capture_sampling=self.capture_sampling, sampling_backend=self.sampling_backend,
-            )
+            bucket = self._new_bucket(shape, padding_block_ids)
             self.buckets[key] = bucket
         elif padding_block_ids is not None and bucket.padding_block_ids is None:
             bucket.set_padding(padding_block_ids)
         return bucket
+
+    def _new_bucket(self, shape, padding_block_ids):
+        return DecodeGraphBucket(
+            self.model, self.cache, shape.batch_size, shape.max_blocks,
+            padding_block_ids=padding_block_ids, capture_sampling=self.capture_sampling,
+            sampling_backend=self.sampling_backend, ops=self.ops,
+        )
 
     def capture(self, batch_size: int, max_blocks: int, *, padding_block_ids=None, warmup: int = 3):
         bucket = self.get(batch_size, max_blocks, padding_block_ids=padding_block_ids)
