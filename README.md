@@ -15,6 +15,10 @@
 
 Qwen3.6 当前支持文本推理，连续批处理通过 Python 调用，混合状态 Prefix Cache 仍在开发路线中。历史 HTTP/SSE 服务和引擎自带 CUDA 算子已从当前版本移除。
 
+## 学习手册
+
+想读懂这个推理引擎，可以从 Layers 章的 dandan_ops 算子开始，跟着源码走完 Qwen3 Dense 和 Qwen3.6 MoE 两条路线，再动手验证分页缓存、连续批处理、CUDA Graph 和投机解码。[从算子到推理引擎](HowToApproachMiniEngine.md)
+
 ## 安装
 
 已验证环境为 Windows 11、RTX 5080（SM120）、Python 3.13、PyTorch 2.9.1+cu128、Transformers 5.24.1 和 dandan-ops CUDA 契约 v4。从源码构建算子库需安装 CUDA Toolkit 12.8 和 Visual Studio 2022 C++ Build Tools。以下命令使用 PowerShell。

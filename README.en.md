@@ -15,6 +15,10 @@ A single-GPU Qwen text inference engine for Windows 11. It supports command-line
 
 Qwen3.6 supports text inference and continuous batching through Python. Hybrid-state prefix caching is on the roadmap. The current release removes the former HTTP/SSE service and engine-owned CUDA operators.
 
+## Learning guide
+
+Start with the dandan_ops operators, then trace Qwen3 Dense and Qwen3.6 MoE through the source. Hands-on exercises cover paged caching, continuous batching, CUDA Graphs, and speculative decoding. [From operators to the inference engine (Simplified Chinese)](HowToApproachMiniEngine.md)
+
 ## Installation
 
 The validated setup uses Windows 11, an RTX 5080 (SM120), Python 3.13, PyTorch 2.9.1+cu128, Transformers 5.24.1, and dandan-ops CUDA contract v4. Building the operator library requires CUDA Toolkit 12.8 and Visual Studio 2022 C++ Build Tools. Run the following in PowerShell.
