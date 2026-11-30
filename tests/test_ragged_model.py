@@ -3,6 +3,7 @@
 import copy
 import os
 
+import dandan_ops
 import pytest
 import torch
 
@@ -100,6 +101,28 @@ def test_ragged_mixed_prefix_positions_cross_pages_and_match_legacy_gqa():
                 torch.testing.assert_close(actual_value, expected_value, atol=2e-6, rtol=2e-5)
             for current, original in zip(actual_cache.gather(layer, table, start), snapshots[request][layer]):
                 torch.testing.assert_close(current, original, atol=0, rtol=0)
+
+
+def test_prefill_layers_reuse_one_plan_and_the_validated_page_table(monkeypatch):
+    model = make_model()
+    cache = model.create_cache(16, 4)
+    legacy_forward(model, [1, 2, 3, 4, 5], cache, [7, 1, 12])
+    batch = metadata([[6, 7]], [[7, 1, 12]], [5])
+    prepare = dandan_ops.prepare_varlen_attention
+    calls = []
+
+    def record_plan(*args, **kwargs):
+        plan = prepare(*args, **kwargs)
+        calls.append(plan)
+        return plan
+
+    def reject_layer_validation(*args, **kwargs):
+        pytest.fail("packed prefill already validated the block tables")
+
+    monkeypatch.setattr(dandan_ops, "prepare_varlen_attention", record_plan)
+    monkeypatch.setattr(cache, "_block_ids", reject_layer_validation)
+    assert model.forward_prefill_batch(batch, cache).shape == (2, model.config.vocab_size)
+    assert calls == [batch.attention_plan]
 
 
 def test_shared_prefix_pages_stay_unchanged_and_requests_do_not_attend_to_each_other():

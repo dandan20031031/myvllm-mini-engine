@@ -412,23 +412,20 @@ class DandanOps(Ops):
                                                    query_start=query_start, backend="auto")
 
     def attention_prefill_batch(self, q, k, v, cache, layer, batch):
-        module = require_dandan_ops()
-        keys, values, q_lengths, kv_lengths = [], [], [], []
-        for index, (start, length) in enumerate(zip(batch.starts, batch.query_lengths)):
-            left, right = batch.query_offsets[index:index + 2]
+        kv_chunks = []
+        for index, start in enumerate(batch.starts):
             if start:
-                chunk_k, chunk_v = cache.gather(layer, batch.block_ids[index], start + length)
+                kv_chunks.append(cache._gather_prefill(layer, batch, index))
             else:
-                chunk_k, chunk_v = k[left:right], v[left:right]
-            keys.append(chunk_k)
-            values.append(chunk_v)
-            q_lengths.append(length)
-            kv_lengths.append(start + length)
-        plan = module.prepare_varlen_attention(q_lengths, kv_lengths, batch.starts,
-                                               device=q.device)
-        key, value = (keys[0], values[0]) if len(keys) == 1 else (torch.cat(keys), torch.cat(values))
+                left, right = batch.query_offsets[index:index + 2]
+                kv_chunks.append((k[left:right], v[left:right]))
+        if len(kv_chunks) == 1:
+            key, value = kv_chunks[0]
+        else:
+            keys, values = zip(*kv_chunks)
+            key, value = torch.cat(keys), torch.cat(values)
         return self._op("attention_prefill_varlen")(
-            q, key, value, plan, causal=True, backend="auto",
+            q, key, value, batch.attention_plan, causal=True, backend="auto",
         )
 
     def attention_decode(self, q, cache, layer, block_tables, lengths):
