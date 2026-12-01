@@ -1,6 +1,7 @@
 """Packed query metadata with independent request positions and paged KV."""
 
 from dataclasses import dataclass, field
+from functools import cached_property
 from numbers import Integral
 
 import torch
@@ -62,6 +63,16 @@ class PrefillBatch:
     @property
     def num_tokens(self):
         return self.query_offsets[-1]
+
+    @cached_property
+    def attention_plan(self):
+        """Reuse the immutable packed layout across all attention layers."""
+        from ..ops import require_dandan_ops
+
+        kv_lengths = tuple(start + length for start, length in zip(self.starts, self.query_lengths))
+        return require_dandan_ops().prepare_varlen_attention(
+            self.query_lengths, kv_lengths, self.starts, device=self.input_ids.device,
+        )
 
     @classmethod
     def from_sequences(cls, token_sequences, block_tables, query_starts, *,

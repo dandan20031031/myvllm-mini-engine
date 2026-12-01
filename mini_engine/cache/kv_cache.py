@@ -155,6 +155,15 @@ class KVCachePool:
         if token_count == 0:
             empty_shape = (0, self.shape.num_kv_heads, self.shape.head_dim)
             return (torch.empty(empty_shape, dtype=self.dtype, device=self.device),) * 2
-        key = self.key[layer, ids].reshape(-1, self.shape.num_kv_heads, self.shape.head_dim)[:token_count]
-        value = self.value[layer, ids].reshape(-1, self.shape.num_kv_heads, self.shape.head_dim)[:token_count]
+        return self._gather_blocks(layer, ids, token_count)
+
+    def _gather_prefill(self, layer, batch, row):
+        """Read the validated device page table created for this prefill batch."""
+        token_count = batch.starts[row] + batch.query_lengths[row]
+        used_pages = (token_count + batch.block_size - 1) // batch.block_size
+        return self._gather_blocks(layer, batch.block_tables[row, :used_pages], token_count)
+
+    def _gather_blocks(self, layer, ids, token_count):
+        key = self.key[layer, ids].flatten(0, 1)[:token_count]
+        value = self.value[layer, ids].flatten(0, 1)[:token_count]
         return key, value
